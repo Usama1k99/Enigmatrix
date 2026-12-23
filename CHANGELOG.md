@@ -10,12 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ---
 ## [3.0.0] - 2026-12-23
 
-Rewritten in Rust. Files encrypted with 2.7.0 decrypt exactly as before.
+Rewritten in Rust. Files encrypted with 2.7.0 and 2.8.0 decrypt exactly as before.
 
 ### Fixed
-
-* **Data loss when decrypting some files**
-  Files whose size is an exact multiple of 1 MiB lost their last 1 MiB when decrypted. The encrypted files were always fine, so decrypting them again with this version gives the whole file.
 
 * **Keys in the saved command history**
   Commands that were queued, or that had a mistake in them, were saved in `config.json` with the key readable. Keys are now replaced with `<key>`, or the command isn't saved. If you used the terminal before, check `command_history` in your old `config.json`.
@@ -40,6 +37,14 @@ Rewritten in Rust. Files encrypted with 2.7.0 decrypt exactly as before.
 ### Removed
 
 * The Python application.
+
+---
+## [2.8.0] - 2026-12-23
+
+### Fixed
+
+* **Data Loss When Decrypting Some Files**
+  Files whose size is an exact multiple of 1 MiB (1,048,576 bytes) lost their last 1 MiB when decrypted. Encrypted files were always complete, so decrypting them again with this version gives the whole file. The file format is unchanged.
 
 ---
 ## [2.7.0] - 2026-02-01

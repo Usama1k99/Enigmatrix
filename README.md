@@ -3,7 +3,7 @@
 A fast file encryption app with a graphical panel and a built-in retro terminal, written in Rust.
 The engine is a separate library, so other projects can use it too.
 
-Files encrypted with Enigmatrix 2.7.0 decrypt exactly as before.
+Files encrypted with Enigmatrix 2.7.0 and 2.8.0 decrypt exactly as before.
 
 ## Features
 

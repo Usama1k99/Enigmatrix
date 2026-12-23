@@ -80,10 +80,10 @@ The result is identical, byte for byte. The work is not:
 ## 7. Compatibility
 
 - **2.7.0 and later** share this format.
-- **2.6.1 and earlier** derived subkeys in a chain, alternating SHA-512 and BLAKE2b. Neither 2.7.0 nor 3.0.0 can
-  decrypt those files, and nothing in a file tells the two formats apart.
-- **Files whose size is an exact multiple of 1 MiB** were encrypted correctly by the Python versions, but lost their
-  last 1 MiB when decrypted. Version 3 decrypts them in full.
+- **2.6.1 and earlier** derived subkeys in a chain, alternating SHA-512 and BLAKE2b. Later versions can't decrypt
+  those files, and nothing in a file tells the two formats apart.
+- **Files whose size is an exact multiple of 1 MiB** lost their last 1 MiB when decrypted with 2.7.0. The encrypted
+  files are complete, and 2.8.0 and later decrypt them in full.
 
 ## 8. Limits
 
