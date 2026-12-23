@@ -455,7 +455,7 @@ impl Bulk {
         if outcome.unverified > 0 {
             let files = count(outcome.unverified);
             notes.push(format!(
-                "{files} of the old format have no reliable check. Make sure that the results are right."
+                "{files} of the old format can't be checked reliably. Make sure that the results are right."
             ));
         }
         if outcome.damaged && self.op == Op::Decrypt && !self.how.force {

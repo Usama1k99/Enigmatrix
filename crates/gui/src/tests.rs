@@ -703,7 +703,7 @@ fn many_files_of_the_old_format() {
     assert!(b.read("old/b.txt.emx") == expected, "differs from the core");
     fs::rename(b.dir.join("old/a.txt.emx"), b.dir.join("old/a.txt.enx")).unwrap();
     let out = b.run("decrypt old back secret -y");
-    assert!(out.contains("2 files of the old format have no reliable check"), "{out}");
+    assert!(out.contains("2 files of the old format can't be checked reliably"), "{out}");
     assert!(b.read("back/a.txt") == b.read("in/a.txt") && b.read("back/b.txt") == b.read("in/b.txt"));
     // Options that make no sense are refused.
     for (line, message) in [
