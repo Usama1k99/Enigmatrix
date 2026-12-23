@@ -238,12 +238,12 @@ mod tests {
 
     #[test]
     fn words_and_options_agree() {
-        let a = p("encrypt a.txt b.enx \"my key\" pub.pem");
-        let b = p("enc --input a.txt --output b.enx --key=my_key --rsa pub.pem");
+        let a = p("encrypt a.txt b.emx \"my key\" pub.pem");
+        let b = p("enc --input a.txt --output b.emx --key=my_key --rsa pub.pem");
         assert_eq!((a.command.name, b.command.name), ("encrypt", "encrypt"));
         let all = |p: &Parsed| ["input", "output", "key", "rsa"].map(|n| p.text(n).unwrap().to_owned());
-        assert_eq!(all(&a), ["a.txt", "b.enx", "my key", "pub.pem"]);
-        assert_eq!(all(&b), ["a.txt", "b.enx", "my_key", "pub.pem"]);
+        assert_eq!(all(&a), ["a.txt", "b.emx", "my key", "pub.pem"]);
+        assert_eq!(all(&b), ["a.txt", "b.emx", "my_key", "pub.pem"]);
         let c = p("encrypt a --key k123 b");
         assert_eq!((c.text("input"), c.text("output"), c.text("key")), (Some("a"), Some("b"), Some("k123")));
     }

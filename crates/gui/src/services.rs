@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use enigmatrix_core::{self as core, KeyKind, MIN_KEY_LEN};
 use zeroize::Zeroizing;
 
+use crate::jobs::Reporter;
 use crate::paths;
 use crate::settings::Settings;
 
@@ -52,6 +53,14 @@ impl Op {
     }
 }
 
+/// What only the terminal can choose.
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    pub format: core::Format,
+    /// Save what's left of a damaged file.
+    pub force: bool,
+}
+
 pub struct Plan {
     pub op: Op,
     pub input: PathBuf,
@@ -59,6 +68,8 @@ pub struct Plan {
     /// None when decrypting with a private RSA key.
     pub key: Option<Zeroizing<String>>,
     pub rsa: Option<PathBuf>,
+    pub format: core::Format,
+    pub force: bool,
     pub cores: usize,
     pub size: u64,
     /// None until there's a benchmark for this core count.
@@ -73,7 +84,9 @@ impl Plan {
         output: Option<&Path>,
         key: &str,
         rsa: Option<&str>,
+        how: How,
     ) -> Result<Self, Problem> {
+        let How { format, force } = how;
         let input = input.ok_or_else(|| Problem::new(Field::File, "Choose a file first"))?;
         if !input.is_file() {
             return Err(Problem::new(Field::File, format!("No such file: \"{}\"", input.display())));
@@ -86,36 +99,47 @@ impl Plan {
         if paths::same_file(input, output) {
             return Err(Problem::new(Field::File, "Input and output can't be the same file"));
         }
+        let header = || {
+            if force {
+                return core::Header::read(&mut std::fs::File::open(input)?);
+            }
+            core::Info::read(input).map(|info| info.header)
+        };
         let needs_private_key = op == Op::Decrypt
-            && core::Info::read(input)
+            && header()
                 .map_err(|e| match e {
                     core::Error::NotEncrypted => Problem::new(
                         Field::File,
                         "This file wasn't encrypted with Enigmatrix, or it's damaged. Choose another file.",
                     ),
-                    e => Problem::new(Field::File, e.to_string()),
+                    e => Problem::new(Field::File, explain(&e, force)),
                 })?
-                .needs_private_key();
+                .wrapped_key
+                .is_some();
         let (key, rsa) = if needs_private_key {
             let rsa = rsa.ok_or_else(|| {
                 Problem::new(Field::Rsa, "This file was encrypted with an RSA key. Choose its private key.")
             })?;
             (None, Some(rsa_path(settings, rsa, op)?))
         } else {
-            check_key(key)?;
+            // With RSA, format 2 uses a random key.
+            if op == Op::Decrypt || rsa.is_none() || format == core::Format::V1 {
+                check_key(key)?;
+            }
             let rsa = rsa.filter(|_| op == Op::Encrypt).map(|rsa| rsa_path(settings, rsa, op)).transpose()?;
             (Some(Zeroizing::new(key.to_owned())), rsa)
         };
         let size = input.metadata().map_err(|e| Problem::new(Field::File, e.to_string()))?.len();
         let cores = settings.cores();
         let seconds = settings.benchmark(cores).map(|bm| size as f64 / (100 << 20) as f64 * bm * 1.25);
-        Ok(Plan { op, input: input.into(), output: output.into(), key, rsa, cores, size, seconds })
+        let (input, output) = (input.into(), output.into());
+        Ok(Plan { op, input, output, key, rsa, format, force, cores, size, seconds })
     }
 
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let mut rows = vec![("Input", self.input.display().to_string()), ("Size", readable_size(self.size))];
         if self.op == Op::Encrypt {
-            let after = readable_size(core::encrypted_size(self.size));
+            let after = readable_size(self.format.encrypted_size(self.size));
             rows.push(("Size after", format!("about {after}")));
         }
         rows.push(("Output", self.output.display().to_string()));
@@ -129,27 +153,44 @@ impl Plan {
         rows
     }
 
-    pub fn run(&self, progress: core::Progress<'_>) -> Result<(), String> {
-        let options = core::Options { threads: self.cores, progress: Some(progress) };
+    pub fn run(&self, job: &Reporter) -> Result<(), String> {
         let pem = self.rsa.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
         let pem = pem.map(Zeroizing::new);
-        let result = match self.op {
+        let outcome = self.work(pem, job).map_err(|e| explain(&e, self.force))?;
+        if outcome.damaged_blocks > 0 {
+            job.note(format!("{} damaged or missing blocks are wrong in the result.", outcome.damaged_blocks));
+        } else if self.op == Op::Decrypt && !outcome.verified {
+            job.note("This file has no reliable check. Make sure that the result is right.".into());
+        }
+        Ok(())
+    }
+
+    fn work(&self, pem: Option<Zeroizing<String>>, job: &Reporter) -> core::Result<core::Outcome> {
+        let key = self.key.as_ref().map_or("", |k| k.as_str()).as_bytes();
+        let (input, output) = (&self.input, &self.output);
+        let task = match self.op {
             Op::Encrypt => {
-                let rsa = pem.map(|pem| core::PublicKey::from_pem(&pem)).transpose().map_err(|e| e.to_string())?;
-                let key = self.key.as_ref().map_or("", |k| k.as_str());
-                core::encrypt_file(&self.input, &self.output, key.as_bytes(), rsa.as_ref(), options)
+                let rsa = pem.map(|pem| core::PublicKey::from_pem(&pem)).transpose()?;
+                core::Task::encrypt(input, output, key, rsa.as_ref()).format(self.format)
             }
-            Op::Decrypt => match (&self.key, pem) {
-                (Some(key), _) => {
-                    core::decrypt_file(&self.input, &self.output, core::Secret::Key(key.as_bytes()), options)
-                }
-                (None, pem) => {
-                    let rsa = core::PrivateKey::from_pem(&pem.unwrap_or_default()).map_err(|e| e.to_string())?;
-                    core::decrypt_file(&self.input, &self.output, core::Secret::PrivateKey(&rsa), options)
-                }
-            },
+            Op::Decrypt if self.key.is_some() => core::Task::decrypt(input, output, core::Secret::Key(key)),
+            Op::Decrypt => {
+                let rsa = core::PrivateKey::from_pem(&pem.unwrap_or_default())?;
+                core::Task::decrypt(input, output, core::Secret::PrivateKey(&rsa))
+            }
         };
-        result.map_err(|e| e.to_string())
+        let task = if self.force { task.force() } else { task };
+        core::run(task, core::Options { threads: self.cores, progress: Some(&job.progress()) })
+    }
+}
+
+/// The error, and what to do about damage.
+fn explain(error: &core::Error, forced: bool) -> String {
+    match error {
+        core::Error::Damaged { .. } if !forced => {
+            format!("{error}. To save what's left of it, use decrypt with --force in the terminal.")
+        }
+        error => error.to_string(),
     }
 }
 
@@ -255,6 +296,11 @@ pub fn check_pair_name(name: &str) -> Result<(), Problem> {
 
 // -- names and numbers ------------------------------------------------------
 
+/// Whether it's named like an encrypted file. Versions up to 3.2 named them .enx.
+pub fn has_encrypted_name(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("enx") || e.eq_ignore_ascii_case("emx"))
+}
+
 /// Where the result goes unless the user chooses: next to the input, never over a file.
 pub fn suggest_output(input: &Path, op: Op) -> PathBuf {
     paths::free(output_name(input, op))
@@ -262,15 +308,13 @@ pub fn suggest_output(input: &Path, op: Op) -> PathBuf {
 
 /// The same, whether or not that name is free.
 pub fn output_name(input: &Path, op: Op) -> PathBuf {
-    let encrypted_ext =
-        |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("enx") || e.eq_ignore_ascii_case("emx"));
     match op {
         Op::Encrypt => {
             let mut name = input.as_os_str().to_owned();
-            name.push(".enx");
+            name.push(".emx");
             name.into()
         }
-        Op::Decrypt if encrypted_ext(input) => input.with_extension(""),
+        Op::Decrypt if has_encrypted_name(input) => input.with_extension(""),
         Op::Decrypt => {
             let stem = input.file_stem().unwrap_or_default().to_string_lossy();
             let ext = input.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();

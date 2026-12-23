@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use enigmatrix_core::{self as core, KeyKind};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::bulk::{Bulk, Content, Item, Outcome, Search, count};
+use crate::bulk::{Bulk, Content, Item, Outcome, Search, count, identify};
 use crate::jobs::{End, Files, Job, Reporter, Wake};
 use crate::paths;
 use crate::platform;
-use crate::services::{self, Field, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
+use crate::services::{self, Field, How, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
 use crate::settings::{Settings, UiMode, WindowMode};
 use crate::terminal::history::History;
 use crate::terminal::prompt::Prompt;
@@ -51,7 +51,9 @@ pub struct Many {
     pub to: Option<PathBuf>,
     pub size: u64,
     pub encrypted: usize,
-    /// How many of those need a private RSA key.
+    /// How many of those can't be opened as they are.
+    pub damaged: usize,
+    /// How many need a private RSA key.
     pub needs_rsa: usize,
 }
 
@@ -60,7 +62,8 @@ impl Many {
         let number = |fits: fn(&Content) -> bool| items.iter().filter(|i| fits(&i.content)).count();
         Many {
             size: items.iter().map(|i| i.size).sum(),
-            encrypted: number(|c| matches!(c, Content::Encrypted { .. })),
+            encrypted: number(|c| matches!(c, Content::Encrypted { .. } | Content::Damaged { .. })),
+            damaged: number(|c| matches!(c, Content::Damaged { .. })),
             needs_rsa: number(|c| matches!(c, Content::Encrypted { needs_rsa: true })),
             to: None,
             items,
@@ -335,7 +338,11 @@ impl App {
             Err(_) if end.cancelled() => self.screen.muted("Cancelled. No output file was written."),
             Err(e) => self.screen.error(format!("Error: {e}")),
         }
+        let note = end.note.clone();
         (running.then)(self, end);
+        if let Some(note) = note {
+            self.screen.line(&note, Style::Amber);
+        }
     }
 
     pub fn cancel_job(&mut self) {
@@ -405,6 +412,13 @@ impl App {
                 if outcome.failed.len() > LISTED {
                     app.screen.error(format!("  …and {} more", outcome.failed.len() - LISTED));
                 }
+                for (path, blocks) in outcome.salvaged.iter().take(LISTED) {
+                    let text = format!("  {}: {blocks} damaged or missing blocks are wrong", path.display());
+                    app.screen.line(&text, Style::Amber);
+                }
+                if outcome.salvaged.len() > LISTED {
+                    app.screen.line(format!("  …and {} more", outcome.salvaged.len() - LISTED), Style::Amber);
+                }
                 if end.cancelled() {
                     let kept = count(outcome.done);
                     app.screen.muted(format!("Cancelled. {kept} finished before that, and nothing half done is left."));
@@ -446,7 +460,12 @@ impl App {
                 return false;
             }
         };
-        let encrypted = core::Info::read(&path).ok().map(|info| info.needs_private_key());
+        let encrypted = match identify(&path) {
+            Content::Encrypted { needs_rsa } => Some(needs_rsa),
+            // Decrypting tells what's wrong. Encrypting it again would only hide that.
+            Content::Damaged { needs_rsa, .. } => Some(needs_rsa == Some(true)),
+            _ => None,
+        };
         let chosen = Chosen { path, size: meta.len(), encrypted };
         if self.output_is_auto {
             self.output = Some(suggest_output(&chosen.path, chosen.likely_op()));
@@ -517,6 +536,15 @@ impl App {
             (Some(many), _) => many.needs_rsa == many.items.len(),
             (None, input) => input.as_ref().is_some_and(|i| i.encrypted == Some(true)),
         }
+    }
+
+    /// Whether encrypting what's chosen would use an RSA key, and so no password.
+    pub fn encrypts_for_rsa(&self) -> bool {
+        let plain = match (&self.many, &self.input) {
+            (Some(many), _) => many.encrypted == 0,
+            (None, input) => input.as_ref().is_some_and(|i| i.encrypted.is_none()),
+        };
+        plain && self.rsa_file.is_some()
     }
 
     /// Whether the user is being asked to confirm.
@@ -719,7 +747,7 @@ impl App {
         self.panel.problems.clear();
         if let Some(many) = &self.many {
             let rsa = self.rsa_file.as_deref();
-            match Bulk::new(&self.settings, op, &many.items, many.to.as_deref(), &self.panel.key, rsa) {
+            match Bulk::new(&self.settings, op, &many.items, many.to.as_deref(), &self.panel.key, rsa, How::default()) {
                 Ok(bulk) => {
                     self.panel.bulk = Some(bulk);
                     self.toast = None;
@@ -734,7 +762,7 @@ impl App {
             (_, input) => input.map(|i| suggest_output(i, op)),
         };
         let rsa = self.rsa_file.as_deref();
-        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa) {
+        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa, How::default()) {
             Ok(plan) => {
                 self.panel.plan = Some(plan);
                 // It would cover the buttons.
@@ -756,7 +784,7 @@ impl App {
         self.start_job(
             label,
             true,
-            move |job| plan.run(&job.progress()),
+            move |job| plan.run(job),
             move |app, end| match end.result {
                 Ok(()) => {
                     app.screen.success(format!("{} {}  →  {}", op.done(), input.display(), output.display()));

@@ -57,18 +57,26 @@ fn golden_vectors() {
         let data = sample(len);
 
         // Matching the Python ciphertext and then decrypting it covers both directions.
-        let bytes = encrypt_bytes(data.clone(), &key, None, 2).unwrap();
+        let bytes = encrypt_bytes_as(Format::V1, data.clone(), &key, None, 2).unwrap();
         assert_eq!(hex(&Sha256::digest(&bytes)), f[2], "memory, {} bytes, order {}", f[1], f[3]);
         assert!(decrypt_bytes(bytes.clone(), Secret::Key(&key), 2).unwrap() == data, "memory, {} bytes", f[1]);
 
         fs::write(&plain, &data).unwrap();
         for threads in [1, 3] {
             let options = Options { threads, progress: None };
-            encrypt_file(&plain, &enc, &key, None, options).unwrap();
+            let queue = Queue::new(Limits { threads, ..Limits::default() });
+            queue.add(Task::encrypt(&plain, &enc, &key, None).format(Format::V1)).unwrap();
+            queue.close();
+            queue.run(&|_, _| ControlFlow::Continue(()));
             assert!(fs::read(&enc).unwrap() == bytes, "file, {} bytes, {threads} threads", f[1]);
-            assert_eq!(encrypted_size(len as u64), bytes.len() as u64);
+            assert_eq!(Format::V1.encrypted_size(len as u64), bytes.len() as u64);
             decrypt_file(&enc, &dec, Secret::Key(&key), options).unwrap();
             assert!(fs::read(&dec).unwrap() == data, "file, {} bytes, {threads} threads", f[1]);
+
+            encrypt_file(&plain, &enc, &key, None, options).unwrap();
+            assert_eq!(encrypted_size(len as u64), fs::metadata(&enc).unwrap().len());
+            let outcome = decrypt_file(&enc, &dec, Secret::Key(&key), options).unwrap();
+            assert!(outcome.verified && fs::read(&dec).unwrap() == data, "format 2, {} bytes", f[1]);
         }
         checked += 1;
     }
@@ -78,7 +86,7 @@ fn golden_vectors() {
 #[test]
 fn rsa_file_from_python() {
     let header = include_bytes!("fixtures/rsa_header.bin");
-    let body = encrypt_bytes(sample(4321), b"rsa wrapped key", None, 1).unwrap();
+    let body = encrypt_bytes_as(Format::V1, sample(4321), b"rsa wrapped key", None, 1).unwrap();
     let file = [&header[..], &body[9..]].concat();
     for pem in [include_str!("fixtures/TEST_ONLY_private.pem"), include_str!("fixtures/TEST_ONLY_private_pkcs8.pem")] {
         let key = PrivateKey::from_pem(pem).unwrap();
@@ -103,13 +111,16 @@ fn rsa_round_trip_and_errors() {
     assert!(matches!(decrypt_bytes(enc, Secret::PrivateKey(&other), 1), Err(Error::WrongPrivateKey)));
 
     let long = [b'x'; 215]; // a 2048-bit key fits 214 bytes
-    assert!(matches!(encrypt_bytes(vec![], &long, Some(&public), 1), Err(Error::KeyTooLongForRsa { max: 214 })));
+    assert!(matches!(
+        encrypt_bytes_as(Format::V1, vec![], &long, Some(&public), 1),
+        Err(Error::KeyTooLongForRsa { max: 214 })
+    ));
     assert!(PublicKey::from_pem(&pair.private_pem).is_err());
 }
 
 #[test]
 fn rejects_what_is_not_encrypted() {
-    let good = encrypt_bytes(sample(10), b"abcd", None, 1).unwrap();
+    let good = encrypt_bytes_as(Format::V1, sample(10), b"abcd", None, 1).unwrap();
     let mut bad_flag = good.clone();
     bad_flag[0] = 2;
     let mut bad_length = good.clone();
@@ -145,5 +156,6 @@ fn progress_and_cancel() {
 
     // Encrypting a file onto itself is safe too.
     encrypt_file(&plain, &plain, b"abcd", None, Options::default()).unwrap();
-    assert!(fs::read(&plain).unwrap() == fs::read(&enc).unwrap());
+    let back = decrypt_bytes(fs::read(&plain).unwrap(), Secret::Key(b"abcd"), 0).unwrap();
+    assert!(back == sample(5 * BLOCK_SIZE + 1));
 }

@@ -8,6 +8,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [4.0.0] - 2026-12-23
+
+**A new file format: safer, faster, and without padding.** Older files still decrypt. Older versions can't open the new
+ones, and say so; use `--format 1` for files that they have to open.
+
+### Added
+
+* **A wrong password is an error** instead of a file of garbage, before anything is written. This also works for nearly all older files.
+* **Damage is noticed**, down to the block: changed bytes, missing or added parts, and blocks moved or taken from another file.
+* Exit codes for scripts: 3 for a wrong password, 4 for a damaged file, 5 for the wrong RSA key.
+* `--json` says whether the result is `verified`. For older files it can't be, so it's `false`.
+* `--force` saves what's left of a damaged file.
+* `--format 1` encrypts into the old format.
+* Python raises `WrongPassword` and `Damaged`, and the errors in browsers have a `code`.
+* All of this also works for many files at once in the app: `--format`, `--force`, and RSA keys without a password. Damaged files are listed, and never encrypted again by mistake.
+
+### Changed
+
+* **Encrypted files are named `.emx`** instead of `.enx`. Files named `.enx` still open, as the name makes no difference.
+* **ChaCha20 replaces the home-made cipher**, which is only used for the old format now. [Encryption Algorithm Explained](Encryption%20Algorithm%20Explained.md) tells why.
+* **Faster**: large files take about half the time on processors with AVX2, and up to 30% less on those with AVX-512, where one thread can be about the same as before. In browsers it's three times as fast.
+* **No padding.** Files grow by about 100 bytes and 16 bytes per MiB, instead of up to 1 MiB.
+* **Guessing passwords is much slower**: each try takes about 17 ms and 19 MB of memory. So does opening a file. Many small files that weren't encrypted in one batch take longer to open because of this.
+* Files with the same password no longer have anything in common.
+* **RSA files no longer hold your password**, but a random key. Encrypting with an RSA key needs no password any more.
+* `--max-memory` can't go below about 24 MB.
+* Rust library: `decrypt_file` returns an `Outcome`, and `FileCipher` replaces `frame`, `unframe` and `Secret::cipher`.
+* The app's icon is sharp at every size.
+* `info --json` also gives the `format` and `block_size`.
+
 ## [3.2.0] - 2026-12-23
 
 A faster engine on Windows, many files at once in the app and on the command line, and a new title bar. The file format is unchanged.

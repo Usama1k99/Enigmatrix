@@ -4,6 +4,7 @@
 //! Nothing here replaces a file, and one file that fails doesn't stop the others.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,9 @@ use zeroize::Zeroizing;
 
 use crate::jobs::{Files, Reporter};
 use crate::paths;
-use crate::services::{Field, Op, Problem, check_key, output_name, readable_size, readable_time, rsa_path};
+use crate::services::{
+    Field, How, Op, Problem, check_key, has_encrypted_name, output_name, readable_size, readable_time, rsa_path,
+};
 use crate::settings::Settings;
 
 /// More than this is likely a whole drive chosen by accident.
@@ -26,7 +29,26 @@ pub enum Content {
     Encrypted {
         needs_rsa: bool,
     },
+    /// Encrypted, but something is wrong or missing. Never taken for a plain file.
+    Damaged {
+        why: String,
+        /// None if not even that can be told.
+        needs_rsa: Option<bool>,
+    },
     Unreadable(String),
+}
+
+pub fn identify(path: &Path) -> Content {
+    match core::Info::read(path) {
+        Ok(info) => Content::Encrypted { needs_rsa: info.needs_private_key() },
+        // The old format has nothing to recognise a cut-off file by but its name.
+        Err(core::Error::NotEncrypted) if !has_encrypted_name(path) => Content::Plain,
+        Err(e @ (core::Error::NotEncrypted | core::Error::Damaged { .. })) => {
+            let header = File::open(path).map_err(Into::into).and_then(|mut file| core::Header::read(&mut file));
+            Content::Damaged { why: e.to_string(), needs_rsa: header.ok().map(|h| h.wrapped_key.is_some()) }
+        }
+        Err(e) => Content::Unreadable(e.to_string()),
+    }
 }
 
 /// A file that was found.
@@ -155,11 +177,7 @@ impl Found<'_> {
         if self.items.len() >= MOST_FILES {
             return Err(format!("There are more than {MOST_FILES} files. Choose fewer at a time."));
         }
-        let content = match core::Info::read(path) {
-            Ok(info) => Content::Encrypted { needs_rsa: info.needs_private_key() },
-            Err(core::Error::NotEncrypted) => Content::Plain,
-            Err(e) => Content::Unreadable(e.to_string()),
-        };
+        let content = identify(path);
         let size = path.metadata().map_or(0, |m| m.len());
         self.items.push(Item { path: path.into(), size, content, under: under.into() });
         Ok(())
@@ -179,6 +197,11 @@ struct Entry {
 pub struct Outcome {
     pub done: usize,
     pub failed: Vec<(PathBuf, String)>,
+    /// Results with this many blocks that are wrong, which only `force` lets pass.
+    pub salvaged: Vec<(PathBuf, u64)>,
+    /// Results that may be wrong, as the old format can't tell.
+    unverified: usize,
+    damaged: bool,
 }
 
 /// Files that are ready to run, with a free name for each result.
@@ -187,7 +210,10 @@ pub struct Bulk {
     entries: Vec<Entry>,
     /// Encrypted ones when encrypting, others when decrypting.
     pub skipped: usize,
-    unreadable: Vec<(PathBuf, String)>,
+    /// They count as failed.
+    unusable: Vec<(PathBuf, String)>,
+    how: How,
+    damaged: bool,
     /// The folder for the results; None puts each next to its file.
     pub to: Option<PathBuf>,
     key: Zeroizing<String>,
@@ -203,6 +229,7 @@ pub fn count(files: usize) -> String {
 }
 
 impl Bulk {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: &Settings,
         op: Op,
@@ -210,17 +237,20 @@ impl Bulk {
         to: Option<&Path>,
         key: &str,
         rsa: Option<&str>,
+        how: How,
     ) -> Result<Self, Problem> {
         if let Some(to) = to.filter(|to| to.exists() && !to.is_dir()) {
             let text = format!("Several files need a folder to go to, and \"{}\" is a file", to.display());
             return Err(Problem::new(Field::File, text));
         }
-        let (mut entries, mut unreadable, mut skipped, mut size) = (vec![], vec![], 0, 0);
+        let (mut entries, mut unusable, mut skipped, mut size, mut damaged) = (vec![], vec![], 0, 0, false);
         let mut taken = HashSet::new();
         for item in items {
             let needs_rsa = match (&item.content, op) {
-                (Content::Unreadable(why), _) => {
-                    unreadable.push((item.path.clone(), why.clone()));
+                (Content::Damaged { needs_rsa: Some(needs_rsa), .. }, Op::Decrypt) if how.force => *needs_rsa,
+                (Content::Damaged { why, .. } | Content::Unreadable(why), _) => {
+                    damaged |= matches!(item.content, Content::Damaged { .. });
+                    unusable.push((item.path.clone(), why.clone()));
                     continue;
                 }
                 (Content::Plain, Op::Encrypt) => false,
@@ -237,14 +267,18 @@ impl Bulk {
             };
             let output = paths::free_where(wanted, |p| p.exists() || taken.contains(&same_key(p)));
             taken.insert(same_key(&output));
-            let weight = if op == Op::Encrypt { core::encrypted_size(item.size) } else { item.size };
+            let weight = if op == Op::Encrypt { how.format.encrypted_size(item.size) } else { item.size };
             size += item.size;
             entries.push(Entry { input: item.path.clone(), output, weight, needs_rsa });
         }
         if entries.is_empty() {
-            let text = match (items.is_empty(), unreadable.first(), op) {
+            let text = match (items.is_empty(), unusable.first(), op) {
                 (true, ..) => "There are no files there".into(),
-                (_, Some((path, why)), _) => format!("Can't open \"{}\": {why}", paths::file_name(path)),
+                (_, Some((path, why)), _) => {
+                    let more =
+                        if unusable.len() > 1 { format!(" (and {} more)", unusable.len() - 1) } else { String::new() };
+                    format!("Can't use \"{}\"{more}: {why}", paths::file_name(path))
+                }
                 (.., Op::Encrypt) => "All of these files are encrypted already".into(),
                 (.., Op::Decrypt) => "None of these files were encrypted with Enigmatrix".into(),
             };
@@ -256,7 +290,9 @@ impl Bulk {
             let text = format!("{} encrypted with an RSA key. Choose its private key.", were(locked));
             return Err(Problem::new(Field::Rsa, text));
         }
-        if locked < entries.len() {
+        // With RSA, format 2 uses a random key.
+        let for_rsa = op == Op::Encrypt && rsa.is_some() && how.format == core::Format::V2;
+        if locked < entries.len() && !for_rsa {
             check_key(key)?;
         }
         // Files that open with the key alone have no use for a private key.
@@ -268,7 +304,9 @@ impl Bulk {
             op,
             entries,
             skipped,
-            unreadable,
+            unusable,
+            how,
+            damaged,
             to: to.map(Path::to_path_buf),
             key: Zeroizing::new(key.to_owned()),
             rsa,
@@ -309,8 +347,8 @@ impl Bulk {
             rows.push(("Time", readable_time(seconds)));
         }
         rows.extend(self.skipped_note().map(|note| ("Skipping", note)));
-        if !self.unreadable.is_empty() {
-            rows.push(("Can't open", count(self.unreadable.len())));
+        if !self.unusable.is_empty() {
+            rows.push(("Can't use", count(self.unusable.len())));
         }
         rows
     }
@@ -324,7 +362,8 @@ impl Bulk {
             Op::Encrypt => (pem.map(core::PublicKey::from_pem).transpose().map_err(|e| e.to_string())?, None),
             Op::Decrypt => (None, pem.map(core::PrivateKey::from_pem).transpose().map_err(|e| e.to_string())?),
         };
-        self.outcome().failed.clone_from(&self.unreadable);
+        self.outcome().failed.clone_from(&self.unusable);
+        self.outcome().damaged = self.damaged;
 
         let total: u64 = self.entries.iter().map(|e| e.weight).sum();
         let files = Files { count: self.len(), ..Files::default() };
@@ -345,8 +384,9 @@ impl Bulk {
             let task = match &private {
                 Some(rsa) if entry.needs_rsa => Task::decrypt(&entry.input, &output, Secret::PrivateKey(rsa)),
                 _ if self.op == Op::Decrypt => Task::decrypt(&entry.input, &output, Secret::Key(self.key.as_bytes())),
-                _ => Task::encrypt(&entry.input, &output, self.key.as_bytes(), public.as_ref()),
+                _ => Task::encrypt(&entry.input, &output, self.key.as_bytes(), public.as_ref()).format(self.how.format),
             };
+            let task = if self.how.force { task.force() } else { task };
             match queue.add(task) {
                 Ok(id) => drop(ids.insert(id, index)),
                 Err(e) => self.finished(&live, index, Err(e)),
@@ -388,13 +428,14 @@ impl Bulk {
             let _ = std::fs::remove_dir(folder);
         }
         let outcome = self.outcome();
-        let left = self.len() + self.unreadable.len() - outcome.done - outcome.failed.len();
+        self.advise(&outcome, job);
+        let left = self.len() + self.unusable.len() - outcome.done - outcome.failed.len();
         if job.is_cancelled() && left > 0 {
             Err(core::Error::Cancelled.to_string())
         } else if disk_full.load(Relaxed) {
             Err(format!("The disk is full. {} left over.", count(left + outcome.failed.len())))
         } else if !outcome.failed.is_empty() {
-            let all = count(self.len() + self.unreadable.len());
+            let all = count(self.len() + self.unusable.len());
             Err(format!("{} of {all} couldn't be {}", outcome.failed.len(), self.op.done().to_lowercase()))
         } else {
             Ok(())
@@ -405,7 +446,27 @@ impl Bulk {
         self.outcome.lock().unwrap()
     }
 
-    fn finished(&self, live: &Mutex<Live>, index: usize, result: core::Result<()>) {
+    /// What to know about results that aren't as good as they look, or could be better.
+    fn advise(&self, outcome: &Outcome, job: &Reporter) {
+        let mut notes = vec![];
+        if !outcome.salvaged.is_empty() {
+            notes.push(format!("{} had damage, and the result is wrong there.", count(outcome.salvaged.len())));
+        }
+        if outcome.unverified > 0 {
+            let files = count(outcome.unverified);
+            notes.push(format!(
+                "{files} of the old format have no reliable check. Make sure that the results are right."
+            ));
+        }
+        if outcome.damaged && self.op == Op::Decrypt && !self.how.force {
+            notes.push("To save what's left of damaged files, use decrypt with --force in the terminal.".into());
+        }
+        if !notes.is_empty() {
+            job.note(notes.join("\n"));
+        }
+    }
+
+    fn finished(&self, live: &Mutex<Live>, index: usize, result: core::Result<core::Outcome>) {
         let entry = &self.entries[index];
         let mut live = live.lock().unwrap();
         let before = live.active.remove(&index).map_or(0, |(work, _)| work);
@@ -414,15 +475,25 @@ impl Bulk {
                 live.work -= before;
                 return;
             }
-            Ok(()) => {
-                self.outcome().done += 1;
+            Ok(result) => {
+                let mut outcome = self.outcome();
+                outcome.done += 1;
+                if result.damaged_blocks > 0 {
+                    outcome.salvaged.push((entry.input.clone(), result.damaged_blocks));
+                } else if self.op == Op::Decrypt && !result.verified {
+                    outcome.unverified += 1;
+                }
+                drop(outcome);
                 live.files.done += 1;
                 // The last one stays on show.
                 live.files.name = paths::file_name(&entry.input);
                 live.files.share = 1.0;
             }
             Err(e) => {
-                self.outcome().failed.push((entry.input.clone(), e.to_string()));
+                let mut outcome = self.outcome();
+                outcome.damaged |= matches!(e, core::Error::Damaged { .. });
+                outcome.failed.push((entry.input.clone(), e.to_string()));
+                drop(outcome);
                 live.files.failed += 1;
             }
         }
@@ -473,7 +544,7 @@ mod tests {
     #[test]
     fn patterns() {
         for (name, pattern) in
-            [("a.JPG", "*.jpg"), ("abc", "a?c"), ("aXbXc", "a*b*c"), ("x", "*"), ("a.b.enx", "*.enx"), ("aab", "*ab")]
+            [("a.JPG", "*.jpg"), ("abc", "a?c"), ("aXbXc", "a*b*c"), ("x", "*"), ("a.b.emx", "*.emx"), ("aab", "*ab")]
         {
             assert!(fits(name, pattern), "{name} {pattern}");
         }

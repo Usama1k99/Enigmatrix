@@ -37,20 +37,34 @@ pub enum Direction {
     Decrypt,
 }
 
-/// Per-thread buffers: one subkey per SIMD lane. Reuse it between calls.
+/// Per-thread buffers: one subkey per SIMD lane. They grow when needed, so reuse it
+/// between calls.
+#[derive(Default)]
 pub struct Workspace {
     keys: Vec<u8>,
-    scratch: Box<Scratch>,
+    scratch: Option<Box<Scratch>>,
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
         self.keys.zeroize();
-        self.scratch.zeroize();
+        self.scratch.iter_mut().for_each(|scratch| scratch.zeroize());
     }
 }
 
 impl ZeroizeOnDrop for Workspace {}
+
+impl Workspace {
+    fn grow(&mut self, lanes: usize) {
+        let len = (lanes - 1) * KEY_STRIDE + BLOCK_SIZE;
+        if self.keys.len() < len {
+            self.keys.zeroize();
+            self.keys = Vec::new(); // before taking more
+            self.keys = vec![0; len];
+        }
+        self.scratch.get_or_insert_with(|| vec![0; 64 * MATRIX_SIZE].into_boxed_slice().try_into().unwrap());
+    }
+}
 
 impl Cipher {
     pub fn new(key: &[u8]) -> Self {
@@ -65,7 +79,6 @@ impl Cipher {
     }
 
     /// Like [`Cipher::new`], hashing `lanes` blocks side by side.
-    #[cfg(any(unix, windows))]
     pub(crate) fn with_lanes(key: &[u8], lanes: usize) -> Self {
         let backend = Backend::available().into_iter().find(|b| b.lanes() == lanes);
         Self::with_backend(key, backend.expect("one of `lane_counts`"))
@@ -92,10 +105,9 @@ impl Cipher {
     /// Buffers for processing up to `blocks` blocks per call without slowing down.
     pub fn workspace(&self, blocks: usize) -> Workspace {
         let lanes = if blocks <= 1 { 1 } else { self.backend.lanes() };
-        Workspace {
-            keys: vec![0; (lanes - 1) * KEY_STRIDE + BLOCK_SIZE],
-            scratch: vec![0; 64 * MATRIX_SIZE].into_boxed_slice().try_into().unwrap(),
-        }
+        let mut work = Workspace::default();
+        work.grow(lanes);
+        work
     }
 
     /// Transform whole blocks in place. `first` is the index of `data`'s first block.
@@ -146,8 +158,8 @@ impl Cipher {
         work: &mut Workspace,
         mut use_key: impl FnMut(&[u8], &mut Scratch) -> Result<()>,
     ) -> Result<()> {
-        let lanes = (work.keys.len() - BLOCK_SIZE) / KEY_STRIDE + 1;
-        let backend = if lanes == self.backend.lanes() { self.backend } else { Backend::Scalar };
+        let backend = if count > 1 { self.backend } else { Backend::Scalar };
+        work.grow(backend.lanes());
         let mut done = 0;
         while done < count {
             let n = (count - done).min(backend.lanes());
@@ -158,7 +170,7 @@ impl Cipher {
             backend.expand(&starts[..n], &mut work.keys, KEY_STRIDE);
             starts.zeroize();
             for i in 0..n {
-                use_key(&work.keys[i * KEY_STRIDE..][..BLOCK_SIZE], &mut work.scratch)?;
+                use_key(&work.keys[i * KEY_STRIDE..][..BLOCK_SIZE], work.scratch.as_mut().unwrap())?;
             }
             done += n;
         }
@@ -180,16 +192,21 @@ pub enum Secret<'a> {
     PrivateKey(&'a PrivateKey),
 }
 
-impl Secret<'_> {
-    /// The cipher for a file with this header.
-    pub fn cipher(self, header: &Header) -> Result<Cipher> {
+impl<'a> Secret<'a> {
+    /// The password of a file, or the private key with what it unlocks.
+    pub(crate) fn matching<'h>(self, header: &'h Header) -> Result<Unlock<'a, 'h>> {
         match (&header.wrapped_key, self) {
-            (None, Secret::Key(key)) => Ok(Cipher::new(key)),
-            (Some(wrapped), Secret::PrivateKey(rsa)) => Ok(Cipher::new(&rsa.unwrap(wrapped)?)),
+            (None, Secret::Key(key)) => Ok(Unlock::Password(key)),
+            (Some(wrapped), Secret::PrivateKey(rsa)) => Ok(Unlock::Unwrap(rsa, wrapped)),
             (None, Secret::PrivateKey(_)) => Err(Error::NeedsKey),
             (Some(_), Secret::Key(_)) => Err(Error::NeedsPrivateKey),
         }
     }
+}
+
+pub(crate) enum Unlock<'a, 'h> {
+    Password(&'a [u8]),
+    Unwrap(&'a PrivateKey, &'h [u8]),
 }
 
 /// 0 means every core. More threads than that would only take memory.

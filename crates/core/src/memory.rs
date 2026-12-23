@@ -1,43 +1,35 @@
-//! The file format on in-memory buffers, reusing the caller's allocation.
+//! Encrypting and decrypting buffers, reusing the caller's allocation.
 
-use crate::header::Info;
-use crate::{BLOCK_SIZE, Cipher, Direction, Header, PublicKey, Result, Secret};
+use crate::{FileCipher, Format, Header, Info, PublicKey, Result, Secret};
 
-/// Lay plaintext out as an encrypted file, header first and blocks padded, but not
-/// encrypted yet. Returns the buffer and where the blocks start.
-///
-/// [`encrypt_bytes`] does this and the encryption; use this to run the blocks
-/// yourself, for instance to report progress.
-pub fn frame(mut data: Vec<u8>, key: &[u8], rsa: Option<&PublicKey>) -> Result<(Vec<u8>, usize)> {
-    let size = data.len();
-    let header = Header::for_plaintext(size as u64, rsa.map(|r| r.wrap(key)).transpose()?).to_bytes();
-    let total = header.len() + size.next_multiple_of(BLOCK_SIZE);
-    data.reserve_exact(total - size);
-    data.resize(total, 0);
-    data.copy_within(..size, header.len());
-    data[..header.len()].copy_from_slice(&header);
-    Ok((data, header.len()))
-}
-
-/// Strip the header and padding from a buffer whose blocks have been decrypted.
-pub fn unframe(data: &mut Vec<u8>, info: &Info) {
-    let (start, size) = (info.header.len(), info.plain_size as usize);
-    data.copy_within(start..start + size, 0);
-    data.truncate(size);
-}
-
-/// Encrypt a buffer into the same bytes [`crate::encrypt_file`] would write.
+/// Encrypt a buffer into the contents of an encrypted file.
 pub fn encrypt_bytes(data: Vec<u8>, key: &[u8], rsa: Option<&PublicKey>, threads: usize) -> Result<Vec<u8>> {
-    let (mut data, start) = frame(data, key, rsa)?;
-    Cipher::new(key).process_parallel(Direction::Encrypt, 0, &mut data[start..], threads);
+    encrypt_bytes_as(Format::default(), data, key, rsa, threads)
+}
+
+/// Like [`encrypt_bytes`] in the format of your choice.
+pub fn encrypt_bytes_as(
+    format: Format,
+    data: Vec<u8>,
+    key: &[u8],
+    rsa: Option<&PublicKey>,
+    threads: usize,
+) -> Result<Vec<u8>> {
+    let file = FileCipher::encrypt(data.len() as u64, key, rsa, format)?;
+    let mut data = file.frame(data);
+    file.process_parallel(&mut data[file.header().len()..], threads)?;
     Ok(data)
 }
 
-/// Decrypt a buffer holding a whole encrypted file.
+/// Decrypt a buffer holding a whole encrypted file. Fails if the key is wrong or the
+/// data damaged, as far as the file can tell; see [`Format`].
 pub fn decrypt_bytes(mut data: Vec<u8>, secret: Secret<'_>, threads: usize) -> Result<Vec<u8>> {
     let info = Info::new(Header::read(&mut data.as_slice())?, data.len() as u64)?;
-    let start = info.header.len();
-    secret.cipher(&info.header)?.process_parallel(Direction::Decrypt, 0, &mut data[start..], threads);
-    unframe(&mut data, &info);
+    let file = FileCipher::decrypt(&info, secret)?;
+    if file.last_block_tells() {
+        file.check_last_block(&mut data[file.offset(file.blocks() - 1) as usize..].to_vec())?;
+    }
+    file.process_parallel(&mut data[file.header().len()..], threads)?;
+    file.unframe(&mut data);
     Ok(data)
 }

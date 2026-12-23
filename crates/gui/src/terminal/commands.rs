@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use enigmatrix_core::VERSION;
+use enigmatrix_core::{Format, VERSION};
 use serde_json::{Map, Value as Json};
 use zeroize::Zeroizing;
 
@@ -14,17 +14,27 @@ use crate::app::{App, WindowRequest};
 use crate::bulk::{Bulk, Search, count, has_wildcard};
 use crate::paths;
 use crate::platform;
-use crate::services::{Op, Plan, check_pair_name, find_key};
+use crate::services::{How, Op, Plan, check_pair_name, find_key};
 use crate::settings::{UiMode, WindowMode, cpu_count};
 
 pub const BANNER: &str = include_str!("../../assets/banner.txt");
 
 type Done = Result<(), CommandError>;
 
-const CRYPTO_FLAGS: &[Flag] = &[
-    Flag::switch("yes", &["y"], "Skip the confirmation"),
-    Flag::switch("recursive", &["r"], "With a folder: the folders inside it too"),
+const YES: Flag = Flag::switch("yes", &["y"], "Skip the confirmation");
+const RECURSIVE: Flag = Flag::switch("recursive", &["r"], "With a folder: the folders inside it too");
+const ENCRYPT_FLAGS: &[Flag] = &[
+    Flag {
+        name: "format",
+        value: Some("n"),
+        choices: &["2", "1"],
+        help: "1 makes a file that versions up to 3.2 can open",
+        ..Flag::DEFAULT
+    },
+    RECURSIVE,
+    YES,
 ];
+const DECRYPT_FLAGS: &[Flag] = &[Flag::switch("force", &[], "Save what's left of a damaged file"), RECURSIVE, YES];
 const WINDOW_CHOICES: &[&str] = &["fullscreen", "maximize", "normal", "small"];
 
 const fn path_arg(name: &'static str, help: &'static str) -> Arg {
@@ -64,22 +74,21 @@ pub static COMMANDS: &[Command] = &[
             path_arg("output", "Where to save the encrypted file, or a folder for many"),
             Arg {
                 name: "key",
-                required: true,
                 flag: true,
                 secret: true,
-                help: "Your key (kept out of history)",
+                help: "Your key (kept out of history). Not needed with --rsa",
                 ..Arg::DEFAULT
             },
             Arg { required: false, ..path_arg("rsa", "Public RSA key in your RSA folder (optional)") },
         ],
-        flags: CRYPTO_FLAGS,
+        flags: ENCRYPT_FLAGS,
         details: "Paths are relative to the current folder (see cwd and cd).\n\
                   With many files, encrypted ones are skipped and nothing is ever replaced.",
         examples: &[
-            "encrypt report.pdf report.pdf.enx \"my key\"",
+            "encrypt report.pdf report.pdf.emx \"my key\"",
             "encrypt photos vault \"my key\" --recursive",
             "encrypt *.jpg . \"my key\"",
-            "encrypt --input a.zip --output a.enx --key s3cret --rsa work_public.pem",
+            "encrypt a.zip a.emx --rsa work_public.pem",
         ],
         run: |app, a| crypto(app, Op::Encrypt, a),
         ..Command::DEFAULT
@@ -90,18 +99,18 @@ pub static COMMANDS: &[Command] = &[
         category: "encryption",
         summary: "Decrypt files made by Enigmatrix",
         args: &[
-            path_arg("input", "Encrypted file, or a folder or pattern like *.enx for many"),
+            path_arg("input", "Encrypted file, or a folder or pattern like *.emx for many"),
             path_arg("output", "Where to save the decrypted file, or a folder for many"),
             Arg { name: "key", flag: true, secret: true, help: "The key it was encrypted with", ..Arg::DEFAULT },
             Arg { required: false, ..path_arg("rsa", "Private RSA key, if it was encrypted with RSA") },
         ],
-        flags: CRYPTO_FLAGS,
+        flags: DECRYPT_FLAGS,
         details: "Give the key, or the private RSA key for files encrypted with RSA.\n\
                   Without --rsa, the key selected in the side panel is used.",
         examples: &[
-            "decrypt report.pdf.enx report.pdf \"my key\"",
+            "decrypt report.pdf.emx report.pdf \"my key\"",
             "decrypt vault photos \"my key\" --recursive",
-            "decrypt --input a.enx --output a.zip --rsa work_private.pem",
+            "decrypt --input a.emx --output a.zip --rsa work_private.pem",
         ],
         run: |app, a| crypto(app, Op::Decrypt, a),
         ..Command::DEFAULT
@@ -585,10 +594,12 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     let selected = app.rsa_file.clone().filter(|_| op == Op::Decrypt);
     let rsa = a.text("rsa").map(str::to_owned).or(selected);
     let key = a.text("key").unwrap_or_default();
+    let format = if a.text("format") == Some("1") { Format::V1 } else { Format::V2 };
+    let how = How { format, force: a.on("force") };
     if !input.is_file() && (input.is_dir() || has_wildcard(&input)) {
-        return crypto_many(app, op, input, output, key, rsa, a);
+        return crypto_many(app, op, input, output, key, rsa, how, a);
     }
-    let plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref())?;
+    let plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref(), how)?;
     if a.on("yes") {
         run_plan(app, plan);
         return Ok(());
@@ -602,6 +613,7 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn crypto_many(
     app: &mut App,
     op: Op,
@@ -609,6 +621,7 @@ fn crypto_many(
     output: PathBuf,
     key: &str,
     rsa: Option<String>,
+    how: How,
     a: &Parsed,
 ) -> Done {
     let (folder, pattern) = if input.is_dir() {
@@ -630,7 +643,7 @@ fn crypto_many(
     app.look(search, move |app, found| {
         let bulk = found
             .map_err(CommandError::new)
-            .and_then(|items| Ok(Bulk::new(&app.settings, op, &items, Some(&output), &key, rsa.as_deref())?));
+            .and_then(|items| Ok(Bulk::new(&app.settings, op, &items, Some(&output), &key, rsa.as_deref(), how)?));
         let bulk = match bulk {
             Ok(bulk) => bulk,
             Err(e) => return app.screen.error(e.message),
@@ -652,7 +665,7 @@ fn run_plan(app: &mut App, plan: Plan) {
     app.start_job(
         label,
         true,
-        move |job| plan.run(&job.progress()),
+        move |job| plan.run(job),
         move |app, end| {
             if end.result.is_ok() {
                 app.screen.spans(&[(&done, Success), (&output, PathStyle)]);

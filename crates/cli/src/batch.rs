@@ -11,14 +11,13 @@ use std::time::{Duration, Instant};
 use enigmatrix_core::{Error, Event, Id, Queue};
 use serde_json::{Value, json};
 
-use crate::{Problem, Request, Result, stop};
+use crate::{Args, Problem, Request, Result, format, stop, verdict};
 
 /// Files added by commands, and what to tell the caller about them.
 pub struct Batch {
     queue: Arc<Queue>,
-    /// Used by files that don't bring their own.
-    key: Option<String>,
-    rsa: Option<PathBuf>,
+    /// Has the key and other settings for files that don't bring their own.
+    args: Args,
     files: Mutex<HashMap<Id, Entry>>,
     events: Mutex<Box<dyn Write + Send>>,
     counts: Mutex<Counts>,
@@ -27,6 +26,7 @@ pub struct Batch {
 struct Entry {
     name: String,
     output: PathBuf,
+    encrypt: bool,
     begun: Instant,
     percent: u64,
 }
@@ -39,13 +39,13 @@ struct Counts {
 }
 
 impl Batch {
-    pub fn new(queue: Arc<Queue>, key: Option<String>, rsa: Option<PathBuf>, events: Option<&Path>) -> Result<Self> {
-        let events: Box<dyn Write + Send> = match events {
+    pub fn new(queue: Arc<Queue>, args: Args) -> Result<Self> {
+        let events: Box<dyn Write + Send> = match &args.events {
             Some(path) => Box::new(File::create(path).map_err(Error::Io)?),
             None => Box::new(io::stdout()),
         };
         let (files, events, counts) = (Mutex::default(), Mutex::new(events), Mutex::default());
-        Ok(Batch { queue, key, rsa, files, events, counts })
+        Ok(Batch { queue, args, files, events, counts })
     }
 
     /// Work until the commands end and every file is done. True if none failed.
@@ -85,7 +85,7 @@ impl Batch {
                 // It may have finished just now, which its event says.
                 id.into_iter().for_each(|id| self.queue.cancel(id));
             }
-            "files" => self.queue.set_files(command.number("value")?),
+            "files" => self.queue.set_files(command.value()?),
             "close" => return Ok(ControlFlow::Break(())),
             _ => return command.apply(&self.queue),
         }
@@ -111,20 +111,22 @@ impl Batch {
                 },
                 input: path("input")?,
                 output,
-                key: command.text("key")?.map(str::to_owned).or_else(|| self.key.clone()),
-                rsa: path("rsa")?.or_else(|| self.rsa.clone()),
+                key: command.text("key")?.map(str::to_owned).or_else(|| self.args.key.clone()),
+                rsa: path("rsa")?.or_else(|| self.args.rsa.clone()),
+                format: command.number("format")?.map_or(Ok(self.args.format), |n| format(n as u64))?,
+                force: command.switch("force")?.unwrap_or(self.args.force),
             };
             let (task, output) = request.task()?;
-            Ok((self.queue.add(task)?, output))
+            Ok((self.queue.add(task)?, output, request.encrypt))
         })();
         match added {
-            Ok((id, output)) => {
-                files.insert(id, Entry { name, output, begun: Instant::now(), percent: 0 });
+            Ok((id, output, encrypt)) => {
+                files.insert(id, Entry { name, output, encrypt, begun: Instant::now(), percent: 0 });
             }
             Err(e) => {
                 drop(files);
                 self.counts.lock().unwrap().failed += 1;
-                self.emit(failure(&name, e.code, &e.message));
+                self.emit(failure(&name, &e));
             }
         }
         Ok(())
@@ -155,18 +157,24 @@ impl Batch {
                 drop(files);
                 let mut counts = self.counts.lock().unwrap();
                 match &result {
-                    Ok(()) => counts.succeeded += 1,
+                    Ok(_) => counts.succeeded += 1,
                     Err(Error::Cancelled) => counts.cancelled += 1,
                     Err(_) => counts.failed += 1,
                 }
                 drop(counts);
                 self.emit(match result {
-                    Ok(()) => json!({
-                        "event": "finished", "id": file.name, "status": "ok",
-                        "output": file.output.to_string_lossy(),
-                        "seconds": (file.begun.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-                    }),
-                    Err(e) => failure(&file.name, e.code(), &e.to_string()),
+                    Ok(outcome) => {
+                        let mut event = json!({
+                            "event": "finished", "id": file.name, "status": "ok",
+                            "output": file.output.to_string_lossy(),
+                            "seconds": (file.begun.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+                        });
+                        if !file.encrypt {
+                            verdict(&mut event, outcome);
+                        }
+                        event
+                    }
+                    Err(e) => failure(&file.name, &e.into()),
                 });
             }
         }
@@ -174,8 +182,11 @@ impl Batch {
     }
 }
 
-fn failure(id: &str, code: &str, message: &str) -> Value {
-    json!({"event": "finished", "id": id, "status": "error", "code": code, "message": message})
+fn failure(id: &str, problem: &Problem) -> Value {
+    let mut event = problem.json();
+    event["event"] = "finished".into();
+    event["id"] = id.into();
+    event
 }
 
 /// Obey the commands that make sense for a single file.
@@ -207,7 +218,7 @@ impl Command {
     /// The commands any run understands.
     fn apply(&self, queue: &Queue) -> Result<ControlFlow<()>> {
         match self.name() {
-            "threads" => queue.set_threads(self.number("value")?),
+            "threads" => queue.set_threads(self.value()?),
             "stop" => {
                 stop::stop(queue);
                 return Ok(ControlFlow::Break(()));
@@ -226,14 +237,29 @@ impl Command {
         }
     }
 
-    fn number(&self, name: &str) -> Result<usize> {
+    fn number(&self, name: &str) -> Result<Option<usize>> {
         let number = self.0[name].as_u64().and_then(|n| n.try_into().ok());
-        number.ok_or_else(|| bad(format!("\"{name}\" must be a whole number")))
+        if number.is_none() && !self.0[name].is_null() {
+            return Err(bad(format!("\"{name}\" must be a whole number")));
+        }
+        Ok(number)
+    }
+
+    fn value(&self) -> Result<usize> {
+        self.number("value")?.ok_or_else(|| bad("\"value\" must be a whole number"))
+    }
+
+    fn switch(&self, name: &str) -> Result<Option<bool>> {
+        match &self.0[name] {
+            Value::Null => Ok(None),
+            Value::Bool(on) => Ok(Some(*on)),
+            _ => Err(bad(format!("\"{name}\" must be true or false"))),
+        }
     }
 }
 
 fn bad(message: impl Into<String>) -> Problem {
-    Problem { code: "bad_command", message: message.into() }
+    Problem::new("bad_command", message.into())
 }
 
 /// Handle each line of standard input (`-`), or of a file as lines are added to it.

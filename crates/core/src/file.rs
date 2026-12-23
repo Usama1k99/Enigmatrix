@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::queue::{Event, Limits, Queue, Task};
+use crate::queue::{Event, Limits, Outcome, Queue, Task};
 use crate::{PublicKey, Result, Secret};
 
 /// Called after each block with (blocks done, blocks in total), from a worker thread
@@ -32,21 +32,23 @@ pub fn encrypt_file(
     rsa: Option<&PublicKey>,
     options: Options<'_>,
 ) -> Result<()> {
-    run(Task::encrypt(input, output, key, rsa), options)
+    run(Task::encrypt(input, output, key, rsa), options).map(drop)
 }
 
 /// Decrypt `input` into `output`, which appears only once everything has been written.
 ///
-/// The format has no checksum: a wrong key gives garbage, not an error.
-pub fn decrypt_file(input: &Path, output: &Path, secret: Secret<'_>, options: Options<'_>) -> Result<()> {
+/// Fails if the key is wrong or the file damaged. Files of format 1 can't always tell,
+/// so the [`Outcome`] says whether the output is known to be right.
+pub fn decrypt_file(input: &Path, output: &Path, secret: Secret<'_>, options: Options<'_>) -> Result<Outcome> {
     run(Task::decrypt(input, output, secret), options)
 }
 
-fn run(task: Task, options: Options<'_>) -> Result<()> {
+/// Do one [`Task`], for its settings that the functions above don't have.
+pub fn run(task: Task, options: Options<'_>) -> Result<Outcome> {
     let queue = Queue::new(Limits { threads: options.threads, ..Limits::default() });
     queue.add(task)?;
     queue.close();
-    let result = Mutex::new(Ok(()));
+    let result = Mutex::new(Err(crate::Error::Cancelled));
     queue.run(&|_, event| {
         match event {
             Event::Progress { done, total } => {

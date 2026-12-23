@@ -375,7 +375,7 @@ impl Question {
             let title = format!("{} {}?", bulk.op.verb(), count(bulk.len()));
             let to = bulk.to.as_ref().map_or("Next to each file".into(), |to| to.display().to_string());
             let mut rows = vec![("Save in", to)];
-            let wanted = |k: &str| matches!(k, "Size" | "RSA key" | "Time" | "Skipping" | "Can't open");
+            let wanted = |k: &str| matches!(k, "Size" | "RSA key" | "Time" | "Skipping" | "Can't use");
             rows.extend(bulk.rows().into_iter().filter(|(k, _)| wanted(k)));
             let go = format!("{} {}", bulk.op.verb(), readable_size(bulk.size));
             return Some(Question { title, rows, note: None, go });
@@ -408,6 +408,7 @@ fn indented<R>(ui: &mut Ui, by: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 fn key_heading(ui: &mut Ui, app: &App) {
     let rsa_only = app.needs_only_rsa();
     let (hint, color) = match app.panel.key.chars().count() {
+        _ if app.encrypts_for_rsa() => ("not used with an RSA key".to_owned(), PATINA),
         0 if rsa_only => ("not needed, the RSA key opens it".to_owned(), PATINA),
         0 => (format!("at least {MIN_KEY_LEN} characters"), PATINA),
         n if n < MIN_KEY_LEN => {
@@ -510,6 +511,7 @@ fn draw_file(ui: &Ui, rect: Rect, response: &egui::Response, app: &App, ux: &Ux)
     }
     if let Some(many) = &app.many {
         let status = match many.encrypted {
+            _ if many.damaged > 0 => format!("{} damaged", count(many.damaged)),
             0 => "None encrypted yet".to_owned(),
             n if n == many.items.len() => "All encrypted".to_owned(),
             n => format!("{n} of them encrypted"),
