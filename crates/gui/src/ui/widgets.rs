@@ -9,6 +9,7 @@ use super::icons::{self, Icon};
 use super::relief::{Reliefs, focus_ring, rim};
 use super::theme::{self, BENCH_LIT, DIM, ETCHED, FAULT, LAMP, PATINA, WELL, alpha, mix};
 use crate::app::{Meter, MeterState};
+use crate::bulk::count;
 
 /// What every control needs to draw itself.
 pub struct Ux {
@@ -346,7 +347,10 @@ impl Ux {
     }
 
     pub fn meter(&self, ui: &mut Ui, meter: &Meter) {
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), if meter.files.is_some() { 82.0 } else { 50.0 }),
+            Sense::hover(),
+        );
         let ctx = ui.ctx();
         let painter = ui.painter();
         let share = if self.motion {
@@ -355,7 +359,11 @@ impl Ux {
             meter.share
         };
         let (status, color) = match meter.state {
-            MeterState::Running => (meter.label.clone(), LAMP),
+            MeterState::Running => match &meter.files {
+                Some(f) if f.failed > 0 => (format!("{} of {}, {} failed", f.done, count(f.count), f.failed), LAMP),
+                Some(f) => (format!("{} of {}", f.done, count(f.count)), LAMP),
+                None => (meter.label.clone(), LAMP),
+            },
             MeterState::Done => (format!("Done in {:.1} s", meter.seconds), theme::VERIFIED),
             MeterState::Cancelled => ("Cancelled".to_owned(), PATINA),
             MeterState::Failed => ("Failed".to_owned(), FAULT),
@@ -376,6 +384,18 @@ impl Ux {
             let shine = Rect::from_min_size(bar.min + vec2(3.0, 1.5), vec2(bar.width() - 6.0, 2.0));
             painter.rect_filled(shine, 1.0, alpha(mix(color, ETCHED, 0.5), 0.6));
         }
+        // The file being worked on, smaller, under the bar for all of them.
+        let Some(files) = &meter.files else { return };
+        let left = rect.min + vec2(4.0, 59.0);
+        let name = elided(painter, &files.name, theme::text(12.0), PATINA, rect.width() - 60.0);
+        painter.galley(left - vec2(0.0, name.size().y / 2.0), name, PATINA);
+        let percent = format!("{:.0}%", files.share * 100.0);
+        let right = pos2(rect.right() - 4.0, left.y);
+        painter.text(right, Align2::RIGHT_CENTER, percent, theme::text(12.0), PATINA);
+        let line = Rect::from_min_size(rect.min + vec2(4.0, 72.0), vec2(rect.width() - 8.0, 4.0));
+        painter.rect_filled(line, 2.0, WELL);
+        let filled = vec2(line.width() * files.share.clamp(0.0, 1.0), line.height());
+        painter.rect_filled(Rect::from_min_size(line.min, filled), 2.0, mix(color, PATINA, 0.35));
     }
 
     /// Content that opens and closes by growing from nothing.

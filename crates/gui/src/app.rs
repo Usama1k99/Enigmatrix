@@ -3,12 +3,16 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enigmatrix_core::{self as core, KeyKind};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::jobs::{End, Job, Reporter, Wake};
+use crate::bulk::{Bulk, Content, Item, Outcome, Search, count};
+use crate::jobs::{End, Files, Job, Reporter, Wake};
 use crate::paths;
 use crate::platform;
 use crate::services::{self, Field, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
@@ -40,6 +44,37 @@ impl Chosen {
     }
 }
 
+/// Several files chosen in the panel.
+pub struct Many {
+    pub items: Vec<Item>,
+    /// Where the results go, if not next to each file.
+    pub to: Option<PathBuf>,
+    pub size: u64,
+    pub encrypted: usize,
+    /// How many of those need a private RSA key.
+    pub needs_rsa: usize,
+}
+
+impl Many {
+    fn new(items: Vec<Item>) -> Self {
+        let number = |fits: fn(&Content) -> bool| items.iter().filter(|i| fits(&i.content)).count();
+        Many {
+            size: items.iter().map(|i| i.size).sum(),
+            encrypted: number(|c| matches!(c, Content::Encrypted { .. })),
+            needs_rsa: number(|c| matches!(c, Content::Encrypted { needs_rsa: true })),
+            to: None,
+            items,
+        }
+    }
+}
+
+/// Looking for files on another thread.
+struct Scan {
+    found: Receiver<Result<Vec<Item>, String>>,
+    stop: Arc<AtomicBool>,
+    then: Then<Result<Vec<Item>, String>>,
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub key: Zeroizing<String>,
@@ -47,6 +82,8 @@ pub struct Panel {
     pub problems: Vec<Problem>,
     /// Waiting for the user to confirm.
     pub plan: Option<Plan>,
+    /// The same for several files.
+    pub bulk: Option<Bulk>,
     /// The name being typed for a new RSA pair, while that row is open.
     pub pair_name: Option<String>,
     overwrite: Option<String>,
@@ -80,6 +117,8 @@ pub struct Meter {
     pub label: String,
     pub share: f32,
     pub state: MeterState,
+    /// For a job with many files.
+    pub files: Option<Files>,
     pub changed: Instant,
     pub seconds: f64,
 }
@@ -107,7 +146,9 @@ type Then<T> = Box<dyn FnOnce(&mut App, T)>;
 pub struct Running {
     pub job: Job,
     live: Option<LiveId>,
-    shown: (u64, u64),
+    /// The bar of the current file, above the one for all.
+    live_file: Option<LiveId>,
+    shown: (u64, u64, Option<Files>),
     then: Then<End>,
 }
 
@@ -127,9 +168,12 @@ pub struct App {
     pub(crate) queue: VecDeque<(String, bool)>,
 
     pub job: Option<Running>,
+    scan: Option<Scan>,
     pub meter: Option<Meter>,
 
     pub input: Option<Chosen>,
+    /// Instead of `input`, when there are several.
+    pub many: Option<Many>,
     pub output: Option<PathBuf>,
     output_is_auto: bool,
     pub keys: Vec<RsaKey>,
@@ -156,8 +200,10 @@ impl App {
             question: None,
             queue: VecDeque::new(),
             job: None,
+            scan: None,
             meter: None,
             input: None,
+            many: None,
             output: None,
             output_is_auto: true,
             keys: vec![],
@@ -207,16 +253,18 @@ impl App {
                 label: label.clone(),
                 share: 0.0,
                 state: MeterState::Running,
+                files: None,
                 changed: Instant::now(),
                 seconds: 0.0,
             });
         }
         let job = Job::start(label, tracked, self.wake.clone(), run);
-        self.job = Some(Running { job, live: None, shown: (0, 0), then: Box::new(then) });
+        self.job = Some(Running { job, live: None, live_file: None, shown: (0, 0, None), then: Box::new(then) });
     }
 
     /// Take in what has happened since the last frame.
     pub fn poll(&mut self) {
+        self.poll_scan();
         if let Some(running) = &self.job {
             let end = running.job.poll();
             self.follow_job(end);
@@ -232,16 +280,34 @@ impl App {
     fn follow_job(&mut self, end: Option<End>) {
         let Some(running) = &mut self.job else { return };
         let (done, total) = running.job.progress();
-        if running.job.tracked && total > 0 && running.shown != (done, total) {
-            running.shown = (done, total);
-            let bar = progress_bar(done, total);
+        let now = (done, total, running.job.files());
+        if running.job.tracked && total > 0 && running.shown != now {
+            let mut bar = progress_bar(done, total);
+            if let Some(files) = &now.2 {
+                let mut name = files.name.replace(['\n', '\r'], "?");
+                if let Some((end, _)) = name.char_indices().nth(40) {
+                    name.replace_range(end.., "…");
+                }
+                let file = format!("File   {}  {name}", progress_bar((files.share * 1000.0) as u64, 1000));
+                // Rewritten for each file, so a thousand of them take no more room than one.
+                match running.live_file {
+                    Some(id) => self.screen.set_live(id, &file),
+                    None => running.live_file = Some(self.screen.live(&file)),
+                }
+                bar = format!("Total  {bar}  {} of {}", files.done, count(files.count));
+                if files.failed > 0 {
+                    bar += &format!(", {} failed", files.failed);
+                }
+            }
             match running.live {
                 Some(id) => self.screen.set_live(id, &bar),
                 None => running.live = Some(self.screen.live(&bar)),
             }
             if let Some(meter) = &mut self.meter {
                 meter.share = done as f32 / total as f32;
+                meter.files.clone_from(&now.2);
             }
+            running.shown = now;
         }
         let Some(end) = end else { return };
         let Some(running) = self.job.take() else { return };
@@ -264,6 +330,8 @@ impl App {
                 self.screen.muted(format!("Time taken for operation: {:.6} s", end.seconds));
             }
             Ok(()) => {}
+            // With many files, some may be finished: `run_bulk` tells.
+            Err(_) if end.cancelled() && running.job.files().is_some() => {}
             Err(_) if end.cancelled() => self.screen.muted("Cancelled. No output file was written."),
             Err(e) => self.screen.error(format!("Error: {e}")),
         }
@@ -274,11 +342,87 @@ impl App {
         if let Some(running) = &self.job {
             running.job.cancel();
         }
+        if let Some(scan) = &self.scan {
+            scan.stop.store(true, Relaxed);
+        }
+    }
+
+    /// Whether what's typed has to wait.
+    pub fn busy(&self) -> bool {
+        self.job.is_some() || self.scan.is_some()
+    }
+
+    // -- many files ---------------------------------------------------------
+
+    /// Find files without holding up the window, then go on with them.
+    pub fn look(&mut self, search: Search, then: impl FnOnce(&mut App, Result<Vec<Item>, String>) + 'static) {
+        if self.scan.is_some() {
+            return self.notify(ToastKind::Info, "Still looking through the other files");
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, found) = mpsc::channel();
+        let (stopped, wake) = (stop.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = sender.send(search.run(&stopped));
+            drop(sender);
+            wake();
+        });
+        self.scan = Some(Scan { found, stop, then: Box::new(then) });
+    }
+
+    pub fn looking(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        let found = match scan.found.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("It stopped unexpectedly".into()),
+            Ok(found) => found,
+        };
+        if let Some(scan) = self.scan.take() {
+            (scan.then)(self, found);
+        }
+    }
+
+    /// Run the files and print what became of them, then go on.
+    pub fn run_bulk(&mut self, bulk: Bulk, then: impl FnOnce(&mut App, End) + 'static) {
+        let (op, files, skipped) = (bulk.op, count(bulk.len()), bulk.skipped_note());
+        let to = bulk.to.as_ref().map_or("next to each file".into(), |to| to.display().to_string());
+        let outcome: Arc<Mutex<Outcome>> = bulk.outcome.clone();
+        self.screen.muted(format!("{} {files}…", op.doing()));
+        self.start_job(
+            format!("{} {files}", op.verb()),
+            true,
+            move |job| bulk.run(job),
+            move |app, end| {
+                let outcome = std::mem::take(&mut *outcome.lock().unwrap());
+                const LISTED: usize = 20;
+                for (path, why) in outcome.failed.iter().take(LISTED) {
+                    app.screen.error(format!("  {}: {why}", path.display()));
+                }
+                if outcome.failed.len() > LISTED {
+                    app.screen.error(format!("  …and {} more", outcome.failed.len() - LISTED));
+                }
+                if end.cancelled() {
+                    let kept = count(outcome.done);
+                    app.screen.muted(format!("Cancelled. {kept} finished before that, and nothing half done is left."));
+                } else if outcome.done > 0 {
+                    app.screen.success(format!("{} {}  →  {to}", op.done(), count(outcome.done)));
+                }
+                if let Some(note) = skipped {
+                    app.screen.muted(format!("Skipped {note}."));
+                }
+                then(app, end);
+            },
+        );
     }
 
     /// Before closing: stop a running encryption and let it clean up after itself.
     pub fn shut_down(&mut self) {
         self.settings.save_history(&self.history.to_save());
+        self.scan = None;
         if let Some(running) = self.job.take().filter(|r| r.job.tracked) {
             running.job.cancel();
             running.job.wait();
@@ -308,6 +452,8 @@ impl App {
             self.output = Some(suggest_output(&chosen.path, chosen.likely_op()));
         }
         self.input = Some(chosen);
+        self.many = None;
+        self.panel.bulk = None;
         true
     }
 
@@ -322,14 +468,80 @@ impl App {
         }
     }
 
+    /// What the user picked or dropped: files, or folders for everything in them.
+    pub fn use_paths(&mut self, sources: Vec<PathBuf>) {
+        if let [file] = sources.as_slice()
+            && !file.is_dir()
+        {
+            return self.use_file(file);
+        }
+        self.panel.problems.clear();
+        self.look(Search { sources, recursive: true, ..Search::default() }, |app, found| match found {
+            Ok(items) if items.is_empty() => app.panel.show(Problem::new(Field::File, "There are no files there")),
+            Ok(items) if items.len() == 1 => app.use_file(&items[0].path),
+            Ok(items) => {
+                let many = Many::new(items);
+                let (files, size) = (count(many.items.len()), readable_size(many.size));
+                app.clear_choice();
+                app.screen.muted(format!("Selected {files} ({size})"));
+                app.many = Some(many);
+            }
+            Err(why) if why == core::Error::Cancelled.to_string() => {}
+            Err(why) => app.panel.show(Problem::new(Field::File, why)),
+        });
+    }
+
+    /// Put the results of several files in this folder, or next to each file.
+    pub fn use_output_folder(&mut self, folder: Option<&Path>) {
+        if let Some(many) = &mut self.many {
+            many.to = folder.map(paths::absolute);
+            self.panel.problems.retain(|p| p.field != Field::File);
+        }
+    }
+
+    pub fn has_input(&self) -> bool {
+        self.input.is_some() || self.many.is_some()
+    }
+
+    pub fn likely_op(&self) -> Op {
+        match (&self.many, &self.input) {
+            (Some(many), _) if many.encrypted * 2 > many.items.len() => Op::Decrypt,
+            (None, Some(input)) => input.likely_op(),
+            _ => Op::Encrypt,
+        }
+    }
+
+    /// Whether everything that's chosen opens with a private RSA key and nothing else.
+    pub fn needs_only_rsa(&self) -> bool {
+        match (&self.many, &self.input) {
+            (Some(many), _) => many.needs_rsa == many.items.len(),
+            (None, input) => input.as_ref().is_some_and(|i| i.encrypted == Some(true)),
+        }
+    }
+
+    /// Whether the user is being asked to confirm.
+    pub fn confirming(&self) -> bool {
+        self.panel.plan.is_some() || self.panel.bulk.is_some()
+    }
+
+    pub fn stop_confirming(&mut self) {
+        self.panel.plan = None;
+        self.panel.bulk = None;
+    }
+
     /// Let go of the chosen file, keeping the key and the RSA selection.
     pub fn clear_input(&mut self) {
+        self.clear_choice();
+        self.screen.muted("No file selected.");
+    }
+
+    fn clear_choice(&mut self) {
         self.input = None;
+        self.many = None;
         self.output = None;
         self.output_is_auto = true;
-        self.panel.plan = None;
+        self.stop_confirming();
         self.panel.problems.retain(|p| p.field != Field::File);
-        self.screen.muted("No file selected.");
     }
 
     pub fn output_is_custom(&self) -> bool {
@@ -401,8 +613,20 @@ impl App {
 
     /// Advice about the RSA selection for the chosen file, before anything is run.
     pub fn rsa_note(&self) -> Option<&'static str> {
-        let input = self.input.as_ref()?;
         let chosen = self.keys.iter().find(|k| Some(&k.file) == self.rsa_file.as_ref());
+        if let Some(many) = &self.many {
+            return match chosen.map(|k| k.kind) {
+                None if many.needs_rsa > 0 => Some("Choose the private key that opens these files."),
+                Some(Some(KeyKind::Public)) if many.needs_rsa > 0 => {
+                    Some("This is a public key. Decrypting needs the private one.")
+                }
+                Some(Some(KeyKind::Private)) if many.encrypted == 0 => {
+                    Some("This is a private key. Encrypting needs a public one.")
+                }
+                _ => None,
+            };
+        }
+        let input = self.input.as_ref()?;
         match (input.encrypted, chosen.map(|k| k.kind)) {
             (None, Some(Some(KeyKind::Private))) => Some("This is a private key. Encrypting needs a public one."),
             (Some(true), Some(Some(KeyKind::Public))) => Some("This is a public key. The file needs its private one."),
@@ -487,12 +711,23 @@ impl App {
     }
 
     pub fn panel_is_empty(&self) -> bool {
-        self.input.is_none() && self.panel.key.is_empty() && self.rsa_file.is_none() && self.panel.problems.is_empty()
+        !self.has_input() && self.panel.key.is_empty() && self.rsa_file.is_none() && self.panel.problems.is_empty()
     }
 
     /// Check the inputs and, if they're fine, ask for confirmation.
     pub fn panel_start(&mut self, op: Op) {
         self.panel.problems.clear();
+        if let Some(many) = &self.many {
+            let rsa = self.rsa_file.as_deref();
+            match Bulk::new(&self.settings, op, &many.items, many.to.as_deref(), &self.panel.key, rsa) {
+                Ok(bulk) => {
+                    self.panel.bulk = Some(bulk);
+                    self.toast = None;
+                }
+                Err(problem) => self.panel.show(problem),
+            }
+            return;
+        }
         let input = self.input.as_ref().map(|i| i.path.as_path());
         let output = match (&self.output, input) {
             (Some(output), _) if !self.output_is_auto => Some(output.clone()),
@@ -510,6 +745,9 @@ impl App {
     }
 
     pub fn panel_run(&mut self) {
+        if let Some(bulk) = self.panel.bulk.take() {
+            return self.panel_run_bulk(bulk);
+        }
         let Some(plan) = self.panel.plan.take() else { return };
         self.screen.mark();
         self.screen.muted(format!("{} {}…", plan.op.doing(), plan.input.display()));
@@ -541,12 +779,28 @@ impl App {
         );
     }
 
+    fn panel_run_bulk(&mut self, bulk: Bulk) {
+        self.screen.mark();
+        let (op, files, folder) = (bulk.op, count(bulk.len()), bulk.folder());
+        self.run_bulk(bulk, move |app, end| {
+            match &end.result {
+                Ok(()) => app.notify(ToastKind::Success, format!("{} {files} in {:.1} s", op.done(), end.seconds)),
+                Err(_) if end.cancelled() => return,
+                Err(e) => {
+                    app.notify(ToastKind::Error, e.clone());
+                    app.panel.show(Problem::new(Field::General, format!("{e}. The terminal lists why.")));
+                }
+            }
+            if let Some(toast) = &mut app.toast {
+                toast.folder = folder;
+            }
+        });
+    }
+
     pub fn panel_reset(&mut self) {
         self.panel.key.zeroize();
         self.panel = Panel::default();
-        self.input = None;
-        self.output = None;
-        self.output_is_auto = true;
+        self.clear_choice();
         self.rsa_file = None;
         self.picked_key = None;
         self.refresh_keys();

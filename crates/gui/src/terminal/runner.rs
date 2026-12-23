@@ -45,7 +45,7 @@ impl App {
     pub fn submit(&mut self, line: &str) {
         if self.question.is_some() {
             self.answer(line);
-        } else if self.job.is_some() {
+        } else if self.busy() {
             if !line.trim().is_empty() {
                 let shown = match parse(line) {
                     Ok(parsed) => parser::mask(line, &parsed.secrets),
@@ -94,7 +94,7 @@ impl App {
     }
 
     pub(crate) fn run_queued(&mut self) {
-        while self.question.is_none() && self.job.is_none() {
+        while self.question.is_none() && !self.busy() {
             let Some((line, record)) = self.queue.pop_front() else { return };
             self.execute(&line, record);
         }
