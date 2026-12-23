@@ -1,0 +1,23 @@
+name: Bench
+on:
+  push:
+    paths: [".github/workflows/bench-temp.yml"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: 3e4b5834c728bdc2b55987befb6b7a82ad5ea511, path: before }
+      - run: cargo build --release -p enigmatrix-cli
+      - run: cd before && cargo build --release -p enigmatrix-cli
+      - shell: bash
+        run: |
+          E="3.2.0=before/target/release/enigmatrix-cli.exe new=target/release/enigmatrix-cli.exe"
+          for m in "" --encrypt; do
+            python crates/cli/bench.py --mb 1024 --threads 1,4 $m $E 2>/dev/null
+            for b in 200x3 10x100 1024,9x75; do python crates/cli/bench.py --batch $b $m $E 2>/dev/null | grep -v "processes x"; done
+          done
