@@ -52,7 +52,7 @@ impl Rail {
             lower.min.y = split;
             lower.max.x -= 12.0;
             let mut below = inside.new_child(UiBuilder::new().id_salt("run").max_rect(lower));
-            self.run(&mut below, app, ux);
+            self.run(&mut below, app, ux, full.height() * 0.24);
             let bottom = below.min_rect().height();
             if (bottom - std::mem::replace(&mut self.bottom, bottom)).abs() > 0.5 {
                 ui.ctx().request_discard("the run section changed height");
@@ -229,7 +229,8 @@ impl Rail {
         trouble(ui, app.panel.problem(Field::Rsa));
     }
 
-    fn run(&mut self, ui: &mut Ui, app: &mut App, ux: &Ux) {
+    /// `most` is how high the list of active files may get.
+    fn run(&mut self, ui: &mut Ui, app: &mut App, ux: &Ux, most: f32) {
         if let Some(meter) = &app.meter {
             let finished = meter.state != MeterState::Running;
             let left = ALERT_TIME.saturating_sub(meter.changed.elapsed());
@@ -237,6 +238,7 @@ impl Rail {
                 ui.ctx().request_repaint_after(left);
             }
             ux.collapsible(ui, "meter", !finished || !left.is_zero(), 260.0, |ui| {
+                ui.add_space(8.0);
                 ux.meter(ui, meter);
                 ui.add_space(4.0);
             });
@@ -247,7 +249,11 @@ impl Rail {
         if open || sheet > 0.0 {
             self.confirm(ui, app, ux, sheet);
         }
-        if !open && sheet < 0.5 {
+        let running = app.meter.as_ref().filter(|m| m.state == MeterState::Running);
+        if let Some(files) = running.and_then(|m| m.files.as_ref()) {
+            // In place of the two keys, which have no use now.
+            ux.tray(ui, files, most);
+        } else if !open && sheet < 0.5 {
             self.keys(ui, app, ux);
         }
         self.sheet_focused &= open;

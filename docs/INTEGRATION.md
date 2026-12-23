@@ -19,6 +19,9 @@ Every way of using it reads and writes the same files.
 enigmatrix-core = { git = "https://github.com/Usama1k99/Enigmatrix" }
 ```
 
+Your own project decides how the engine is built. For full speed on processors with AVX-512, copy
+[`.cargo/config.toml`](../.cargo/config.toml) into it. Without that, everything works the same, a bit slower.
+
 ```rust
 use std::{ops::ControlFlow, path::Path};
 use enigmatrix_core::{Options, Secret, decrypt_file, encrypt_file};

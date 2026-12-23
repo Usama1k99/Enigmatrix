@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [Unreleased]
+
+### Changed
+
+* **Faster on processors with AVX-512**, such as Ryzen 7000 and 9000: files in memory take about 20% less time, and 40% less CPU time. The program checks the processor itself, and nothing changes on others.
+
 ## [4.0.0] - 2026-12-23
 
 **A new file format: safer, faster, and without padding.** Older files still decrypt. Older versions can't open the new
@@ -26,6 +32,7 @@ ones, and say so; use `--format 1` for files that they have to open.
 
 ### Changed
 
+* **Every file has its own progress bar** when there are many. In the terminal, the bar for all of them stays at the bottom. The panel shows it with the files being worked on.
 * **Encrypted files are named `.emx`** instead of `.enx`. Files named `.enx` still open, as the name makes no difference.
 * **ChaCha20 replaces the home-made cipher**, which is only used for the old format now. [Encryption Algorithm Explained](Encryption%20Algorithm%20Explained.md) tells why.
 * **Faster**: large files take about half the time on processors with AVX2, and up to 30% less on those with AVX-512, where one thread can be about the same as before. In browsers it's three times as fast.

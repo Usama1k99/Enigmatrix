@@ -1,159 +1,145 @@
-# GPU acceleration: plan for version 4.0
+# GPU acceleration: plan and estimates
 
-**Status:** proposal. Nothing here is built. It replaces the plan for version 3, whose cipher was slower and very different.
+**Status:** proposal. Nothing here is built yet.
 
 ## Short answer
 
-**Not worth building.** Version 4 encrypts so fast on the CPU that a GPU has almost nothing left to save.
+Yes, a dedicated GPU can make Enigmatrix faster, but only for **files of several GB on a fast NVMe SSD**.
 
-| Question | Answer |
-| --- | --- |
-| Most that **any** GPU could gain on a large file, with 4 threads (measured) | **1.2 to 1.3×**, and only if the file is already in memory |
-| On a SATA SSD or a hard disk | **Nothing.** The drive is several times slower than the encryption |
-| 200 small files | At most 1.2×. The time goes to the password step, not to encryption |
-| A cheaper way to about the same gain | **Yes**: turn on AVX-512 for ChaCha20. One build option instead of a GPU engine |
+- **10 GB or more, 6 GB/s SSD:** about 1.4 to 3.3 times faster.
+- **1 GB:** about the same, up to 1.4 times faster on a 4-core CPU.
+- **100 MB, or any file on a SATA SSD or hard disk:** no gain.
 
-## What changed since the old plan
+The Rust version is already close to the speed of most SSDs, so there's little time left to save.
 
-| | Version 3 | Version 4 |
+**Recommendation:** build only step 1 below, a small speed test. Run it on a PC with a dedicated GPU, and continue only
+if it shows a real gain.
+
+Encrypted files would stay exactly the same, whichever of the CPU or GPU made them.
+
+## Where the time goes today
+
+Measured per CPU core on the 4-core test machine, on 1 MiB blocks:
+
+| Work | AVX2 (most PCs) | AVX-512 |
 | --- | --- | --- |
-| Slowest part | Subkeys: 16,384 hashes in a row for each block | Nothing stands out |
-| Encryption and tags, one core | 0.55 GB/s (AVX2), 1.1 GB/s (AVX-512) | 1.3 GB/s (AVX2), 1.6 GB/s (AVX-512) |
-| What a GPU would do | Only make subkeys. The file never left the CPU | Get the whole file, encrypt it and send it back |
-| Best case in the plan | 2 to 3× on files of 10 GB and more | 1.3× |
+| Making the subkeys (SHA-512) | 85% of the time | 69% |
+| XOR, modular arithmetic and swaps | 15% | 31% |
+| **Speed, both together** | **0.55 GB/s per core** | **1.1 GB/s per core** |
 
-The cipher now suits a GPU much better: ChaCha20 has no long chains, so even one block splits into thousands of
-independent pieces. But the CPU gained from the same change, and now copying the file to the card and back
-costs about as much as encrypting it.
+So the GPU should make the subkeys. The CPU can do the rest at 3.9 GB/s per core.
 
-## How much could be saved at most
+## Why a GPU doesn't help small files
 
-To find the limit, a test build of 4.0 **skipped encryption and tags completely**. It only reads and writes. No GPU can be
-faster than that, because it would have to do the same and more.
+Each block's subkey is a chain of 16,384 hashes, and each hash needs the one before it. A GPU can't speed up one chain.
+It can only run hundreds of chains side by side.
 
-1 GB in memory, 4 cores with AVX-512 on Linux, median of 7 runs:
+One chain takes about 0.06 to 0.12 s on a GPU, so **a batch of 1 block takes as long as a batch of 500**. In that time,
+an 8-core CPU has already finished a 250 to 500 MB file. Starting the GPU adds about 0.25 s more.
 
-| | Now | With AVX-512 ChaCha20 | Encryption takes no time (the limit) |
-| --- | ---: | ---: | ---: |
-| Decrypt, 4 threads | 0.33 s | **0.26 s** | 0.25 s |
-| Encrypt, 4 threads | 0.34 s | **0.26 s** | 0.26 s |
-| Decrypt, 1 thread | 1.12 s | 0.78 s | 0.36 s |
-| Encrypt, 1 thread | 1.07 s | 0.81 s | 0.39 s |
-| Decrypt 10 × 100 MB, batch | 0.38 s | 0.31 s | 0.19 s |
-| Decrypt 200 × 3 MB, batch | 1.29 s | not measured | 1.05 s |
+Changing the chain would remove this limit, but would also change the file format, so old files wouldn't open.
 
-- **With 4 threads, the AVX-512 option already reaches the limit** for one large file. A GPU couldn't add anything.
-- The one-thread rows have more room, but the answer there is to use more threads. That is the default.
-- For many files of medium size the limit is 2×. A real GPU would lose much of that to copying.
+## Estimated performance
 
-## On your PC
+**The GPU numbers are calculated, not measured**, because the test machine has no GPU. The CPU numbers are
+calculated from measured per-core speeds. Ranges go from cautious to expected.
 
-Ryzen 5 7600X, 6 cores with AVX-512, two SATA SSDs. The first three rows come from [Benchmarks](BENCHMARKS.md):
+### Real files
 
-| Part of the work | Speed |
-| --- | --- |
-| Encryption, one core (2 GB in 0.72 s of CPU time) | about 3 GB/s |
-| Decrypting a 2 GB file that is already in memory, all in all | 1.4 GB/s |
-| Encrypting a 512 MB file that is already in memory, all in all | 2.8 GB/s |
-| Reading from a SATA SSD | at most about 0.54 GB/s |
-| Writing to a SATA SSD | at most about 0.5 GB/s, and [below 0.1 GB/s](https://www.tomshardware.com/reviews/crucial-bx500-ssd%2C5377-5.html) on a BX500 after about 48 GB without a break |
+For CPUs with AVX2, RTX 3060 class GPU. A faster card changes little here, because the SSD or CPU is the limit.
 
-**One core encrypts about 5 times faster than your drives can read.** So for files that aren't in memory yet:
+| SSD | File | 4 cores, now | 4 cores + GPU | 8 cores, now | 8 cores + GPU |
+| --- | --- | --- | --- | --- | --- |
+| NVMe, 6 GB/s | 100 MB | 0.06 s | 0.06 s | 0.03 s | 0.03 s |
+| | 1 GB | 0.56 s | 0.45–0.56 s | 0.28 s | 0.28 s |
+| | 10 GB | 5.6 s | 2.0–2.6 s (**2.2–2.8×**) | 2.8 s | 1.8–2.0 s (**1.4–1.5×**) |
+| | 50 GB | 28 s | 8.7–10.7 s (**2.6–3.2×**) | 14 s | 8.5–8.7 s (**1.6×**) |
+| NVMe, 3 GB/s | 1 GB | 0.56 s | 0.49–0.56 s | 0.33 s | 0.33 s |
+| | 10 GB | 5.6 s | 3.5–3.7 s (**1.5–1.6×**) | 3.3 s | 3.3 s |
+| | 50 GB | 28 s | 17 s (**1.7×**) | 17 s | 17 s |
+| SATA SSD, 0.5 GB/s | 10 GB | 20 s | 20 s | 20 s | 20 s |
 
-| File on a SATA SSD | Time the drive needs at least | CPU time for encryption, on all cores together | Gain from a GPU |
-| --- | ---: | ---: | ---: |
-| 1 GB | 1.9 s | 0.35 s | none |
-| 10 GB | 19 s | 3.4 s | none |
-| 50 GB | 93 s | 17 s | none |
+This assumes the SSD can read and write at full speed at the same time. Many slow down during long writes, which makes
+the GPU's gain smaller.
 
-The CPU encrypts while the drive reads, so the two columns don't add up: the CPU mostly waits.
-**A faster drive would help you far more than a graphics card.** An NVMe SSD at 5 GB/s or more would make the first column
-about ten times smaller.
+CPUs with AVX-512, such as Ryzen 7000 and 9000, are about twice as fast per core. With 8 cores they should reach about
+6 GB/s on files without a GPU, so a GPU would add almost nothing.
 
-## With faster drives
+### In memory, without a disk
 
-Estimates for 10 GB on 6 cores with AVX-512. "Now" and "limit" assume that files run as fast as in the tests above.
+This shows the difference between cards. It matters for other projects that use the engine on data in memory.
 
-| Drive | Now | AVX-512 ChaCha20 | Limit for any GPU |
-| --- | ---: | ---: | ---: |
-| SATA, 0.54 GB/s | 19 s | 19 s | 19 s |
-| NVMe, 3 GB/s | 3.5 s | 3.3 s | 3.3 s |
-| NVMe, 7 GB/s | 3.5 s | 2.6 s | 2.5 s |
+| Data | 8 cores, now | + RTX 3060 | + RX 6700 XT | + RTX 4090 |
+| --- | --- | --- | --- | --- |
+| 1 GB | 0.23 s | 0.23 s | 0.23 s | 0.23 s |
+| 10 GB | 2.3 s | 1.1–1.6 s (1.4–2.1×) | 0.8–1.3 s (1.8–3×) | 1.0–1.5 s (1.5–2.3×) |
+| 50 GB | 11.4 s | 4.4–6.5 s (1.8–2.6×) | 2.7–4.5 s (2.6–4.2×) | 3.9–6.0 s (1.9–2.9×) |
 
-## Could the GPU itself do it?
+The RTX 4090 isn't ahead because the length of one chain is the limit, not the number of cores on the card. The time for
+one chain is the least certain number here, above all on NVIDIA cards.
 
-Easily. The card is not the problem, the way there and back is.
+### Costs
 
-| Step | Speed | Source |
+| | Now | With GPU |
 | --- | --- | --- |
-| ChaCha20 on a card, data already there | up to 211 GB/s | [Published paper](https://wenku.csdn.net/doc/5zn9ez2dj2), card not named in the summary |
-| ChaCha20 and BLAKE3 on an RTX 3060 | about 100 GB/s | Estimate: 28 operations per byte, at half of the card's theoretical speed |
-| PCIe 4.0 x16, each way | about 25 GB/s | [Typical value](https://forums.developer.nvidia.com/t/question-about-pci-e-transfer-throughput/328759) |
-| A whole program with ChaCha20 on an RTX 5060 Ti, copying included | **3.2 to 3.6 GB/s** | [Measured by a Bitcoin developer](https://groups.google.com/g/bitcoindev/c/SZZftdsfFNs), for a different use |
-| Encryption and tags on 4 CPU cores, in memory | **5.4 to 6.3 GB/s** | Measured here |
-| The same with AVX-512 ChaCha20 | **8.5 to 9 GB/s** | Measured here |
+| Memory while running | 23 MB (AVX2) or 39 MB (AVX-512) on 4 cores | about 0.3 to 1 GB of RAM, and as much video memory |
+| Windows exe | 7.4 MB | about 13 MB |
 
-The small graphics unit inside a Ryzen 7600X doesn't help either. By the same estimate it reaches about 5 GB/s at best, less than
-the CPU next to it, and uses the same memory.
+The GPU would also use more power, but would leave the CPU freer for other programs on large files.
 
-**The password step doesn't suit a GPU.** Argon2id was designed that way: each password needs 19 MB and
-has to be worked through in order. One password would take longer on a GPU than on the CPU.
+## Design
 
-## Better ways to spend the effort
+1. **The GPU is one more worker.** CPU threads already take blocks from a shared list. The GPU would take large batches
+   from the same list, so the CPU works from the first moment and never waits for the GPU to start.
+2. **The GPU only makes subkeys.** The CPU combines them with the file. This needs one small shader, and the file's
+   contents never go to the video card. Moving all the work to the GPU could come later, but SSDs are too slow for it
+   to matter.
+3. **Dedicated GPUs only.** `wgpu` reports whether a card is dedicated or integrated. Integrated ones are skipped.
+4. **It's used only when it helps.** Files under about 2 GB stay on the CPU. A short test on the first large file
+   measures both, and the GPU is left off if it isn't faster.
+5. **It falls back to the CPU.** If there's no suitable card, the driver fails or video memory runs out, the CPU does
+   those blocks. The result is the same.
+6. **Vulkan through `wgpu`.** One shader covers NVIDIA, AMD and Intel cards on Windows and Linux.
+7. **Its own crate, `crates/gpu`.** The core stays small, and Encryptify, Enveil and the mpv player only get the GPU
+   code if they ask for it. Browsers don't offer the 64-bit numbers the shader uses, so Enveil's web version would
+   stay on the CPU.
 
-| | Gain | Effort | Risk |
-| --- | --- | --- | --- |
-| **1. AVX-512 for ChaCha20** | One thread 1.3 to 1.4×, 4 threads 1.25×, a third to nearly half less CPU time. Only on processors with AVX-512, such as Ryzen 7000 and 9000 | One build option, `--cfg chacha20_avx512`, in the release build | Low. Checks the processor itself and uses AVX2 otherwise. A file made without it opened with it. But the library leaves it off by default, so it needs the full tests |
-| **2. More passwords at once** | For many small files that were encrypted separately. The engine does at most 4 at a time, and your PC has 6 cores: perhaps 1.3× | Small | 19 MB more memory for each |
-| **3. A GPU engine** | At most 1.3× on large files in memory. None on SATA drives | Weeks, and then drivers to support | See below |
+## Steps
 
-## If you still want a GPU version
-
-1. **`crates/gpu`**, a separate crate with `wgpu` (Vulkan), so that the engine, Enveil, Encryptify and the mpv player stay small without it.
-2. **The whole block goes to the card**: ChaCha20 and BLAKE3 run there, on batches of 64 to 256 blocks. While one batch
-   is computed, the next one is sent and the last one comes back.
-3. **The CPU keeps working too**, on blocks from the same list, and takes over if the card or its driver fails.
-4. **The file format stays the same.** Files are identical, whichever of the two made them.
-5. **Only used if it helps**: dedicated cards, files over 1 GB, and only if a short test shows that it's faster.
-
-| Step | What | Continue only if |
+| Step | What | Continue if |
 | --- | --- | --- |
-| 1 | A test program: encrypt 10 GB in memory on the GPU, copying included. 2 to 3 days | At least 2× the CPU **with** AVX-512, so about 18 GB/s for 4 cores |
-| 2 | `crates/gpu` with wiping, limits and fallback | Every file is identical to the CPU's |
-| 3 | Sharing the work between both | Never more than 5% slower at any size |
-| 4 | Settings, documentation, release | Works on real NVIDIA, AMD and Intel cards |
+| 1 | Speed test: a small program that makes subkeys on the GPU, checks them against the CPU and prints both speeds | At least 1.5× faster on a 10 GB file, estimated from its result |
+| 2 | `crates/gpu`: batches, video memory limits, fallback, wiping subkeys from memory after use | Output matches the CPU for all test files |
+| 3 | Share work between CPU and GPU in the file code | Never more than 5% slower than CPU only, at any size |
+| 4 | Setting in the app (Automatic / CPU only), `--gpu` option in the command line, GPU line in the benchmark | Works on real NVIDIA and AMD cards |
+| 5 | Changelog, integration guide, release as 3.1.0 | |
 
-I expect it to stop at step 1.
+## Risks
 
-**What it would cost**
+- **Real cards may be slower than estimated.** That's why step 1 comes first.
+- **Windows resets a GPU that is busy for more than
+  [2 seconds](https://learn.microsoft.com/windows-hardware/drivers/display/timeout-detection-and-recovery).** Work
+  would be sent in much shorter pieces.
+- **Subkeys would be in video memory.** They'd be overwritten after use, but a crash could leave them there.
+- **Drivers differ.** Every new GPU and driver would first have to reproduce a known subkey before it's used.
+- **Testing needs real cards.** The build servers have none.
 
-| | Now | With a GPU (estimate) |
-| --- | --- | --- |
-| Memory for a large file | 23 MB | 0.3 to 0.6 GB, and as much on the card |
-| Size of the app | One small exe | About 6 MB more |
-| Start | At once | About 0.25 s for the card |
-| **Your file and its key** | **Only in main memory** | **Also in the card's memory.** They'd be wiped after use, but a crash could leave them there |
-| Testing | Automatic, on every change | Needs real cards, which the build servers don't have |
+## How the estimates were made
 
-The last two are new disadvantages. The old plan never sent the file's contents or key to the card.
+**Tested**
+- A first version of the shader ran on a software GPU. All 8 test subkeys were **identical** to the CPU's.
+- AMD's open-source Linux driver compiled it for the RX 6700 XT: about 6,400 instructions and 8,700 cycles per hash,
+  which gives 0.057 s per chain at 2.5 GHz.
 
-## When it would make sense
-
-- Your data is **already on the card**, for example in a video or AI program.
-- A server encrypts large amounts of data **in memory**, over PCIe 5.0, and its CPU is busy with other things.
-
-None of your projects does this at the moment: the app, mpv and Enveil work with files, and Encryptify runs in browsers.
-
-## Recommendation
-
-1. **Don't build the GPU version.**
-2. **Try AVX-512 for ChaCha20** in the next small release. It gives about the same gain, without any of the costs.
-3. **Look at this again** if you get an NVMe drive of 10 GB/s or more and large files still take too long.
-
-## What is measured and what isn't
-
-- **Measured:** the tables under "How much could be saved at most", and the CPU speeds. The machine has 4 cores of an Intel Xeon with
-  AVX-512, and files were kept in memory. Small differences, such as 0.25 and 0.26 s, are noise.
-- **Your PC:** its speeds are from [Benchmarks](BENCHMARKS.md). The times for files on the SATA drives are calculated from
-  the drives' rated speed. The AVX-512 option hasn't been tested on your Ryzen.
-- **Estimated:** everything about GPUs. No card was available here.
+**Assumed**
+- Hash speed: 70% of published hashcat SHA-512 results, or 50% for the cautious end. They are 994 MH/s for the
+  [RTX 3060 and 1,464 MH/s for the RX 6700 XT](https://www.hwcooling.net/wp-content/uploads/2024/02/sparkle-arc-a580-orc-g267.html),
+  and [7,483 MH/s for the RTX 4090](https://gist.github.com/Chick3nman/32e662a5bb63bc4f51b847bb422222fd).
+- Time per chain on NVIDIA: 0.10 to 0.12 s. This is a guess from the card's design. The cautious end doubles the time
+  for every card.
+- Transfer from the card: 24 GB/s, just under the
+  [25 GB/s typical of PCIe 4.0 x16](https://forums.developer.nvidia.com/t/question-about-pci-e-transfer-throughput/328759), or 12 GB/s for the cautious
+  end.
+- GPU start-up: 0.25 s, or 0.5 s for the cautious end.
+- CPU speed grows evenly with cores. That held from 1 to 4 cores; 8 is assumed.
+- Batches of 256 to 1,024 blocks, whichever is fastest.

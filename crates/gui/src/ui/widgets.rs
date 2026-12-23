@@ -10,6 +10,7 @@ use super::relief::{Reliefs, focus_ring, rim};
 use super::theme::{self, BENCH_LIT, DIM, ETCHED, FAULT, LAMP, PATINA, WELL, alpha, mix};
 use crate::app::{Meter, MeterState};
 use crate::bulk::count;
+use crate::jobs::Files;
 
 /// What every control needs to draw itself.
 pub struct Ux {
@@ -347,10 +348,7 @@ impl Ux {
     }
 
     pub fn meter(&self, ui: &mut Ui, meter: &Meter) {
-        let (rect, response) = ui.allocate_exact_size(
-            vec2(ui.available_width(), if meter.files.is_some() { 82.0 } else { 50.0 }),
-            Sense::hover(),
-        );
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
         let ctx = ui.ctx();
         let painter = ui.painter();
         let share = if self.motion {
@@ -384,18 +382,49 @@ impl Ux {
             let shine = Rect::from_min_size(bar.min + vec2(3.0, 1.5), vec2(bar.width() - 6.0, 2.0));
             painter.rect_filled(shine, 1.0, alpha(mix(color, ETCHED, 0.5), 0.6));
         }
-        // The file being worked on, smaller, under the bar for all of them.
-        let Some(files) = &meter.files else { return };
-        let left = rect.min + vec2(4.0, 59.0);
-        let name = elided(painter, &files.name, theme::text(12.0), PATINA, rect.width() - 60.0);
-        painter.galley(left - vec2(0.0, name.size().y / 2.0), name, PATINA);
-        let percent = format!("{:.0}%", files.share * 100.0);
-        let right = pos2(rect.right() - 4.0, left.y);
-        painter.text(right, Align2::RIGHT_CENTER, percent, theme::text(12.0), PATINA);
-        let line = Rect::from_min_size(rect.min + vec2(4.0, 72.0), vec2(rect.width() - 8.0, 4.0));
-        painter.rect_filled(line, 2.0, WELL);
-        let filled = vec2(line.width() * files.share.clamp(0.0, 1.0), line.height());
-        painter.rect_filled(Rect::from_min_size(line.min, filled), 2.0, mix(color, PATINA, 0.35));
+    }
+
+    /// The files being worked on, in a tray that scrolls by itself. `most` limits its height.
+    pub fn tray(&self, ui: &mut Ui, files: &Files, most: f32) {
+        const ROW: f32 = 34.0;
+        const PAD: f32 = 6.0;
+        // Close to the bar for all of them, which it belongs to.
+        ui.add_space(-10.0);
+        // Room for as many as run at once, so that nothing moves while they come and go.
+        let used = files.active.iter().map(|f| f.slot + 1).max().unwrap_or(0);
+        let rows = used.max(files.count.min(4)) as f32;
+        let height = (rows * ROW).min(most.max(1.5 * ROW));
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 2.0 * PAD), Sense::hover());
+        self.well(ui.painter(), rect.shrink(2.0), 12.0, 1, WELL);
+        let view = rect.shrink2(vec2(4.0, PAD));
+        let mut inside = ui.new_child(UiBuilder::new().id_salt("tray").max_rect(view));
+        egui::ScrollArea::vertical().id_salt("active files").auto_shrink(false).show(&mut inside, |ui| {
+            let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows * ROW), Sense::hover());
+            for file in &files.active {
+                let top = whole.top() + file.slot as f32 * ROW;
+                let row = Rect::from_min_size(pos2(whole.left() + 12.0, top), vec2(whole.width() - 24.0, ROW));
+                let percent = format!("{:.0}%", file.share * 100.0);
+                let response = ui.interact(row, ui.scope_id().with(("file", file.index)), Sense::hover());
+                response.widget_info(|| {
+                    WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{} {percent}", file.name))
+                });
+                let share = if self.motion {
+                    ui.ctx().animate_value_with_time(response.id.with("share"), file.share, 0.1)
+                } else {
+                    file.share
+                };
+                let painter = ui.painter();
+                let middle = row.top() + 13.0;
+                painter.text(pos2(row.right(), middle), Align2::RIGHT_CENTER, percent, theme::text(12.0), PATINA);
+                let name = elided(painter, &file.name, theme::text(13.0), ETCHED, row.width() - 44.0);
+                painter.galley(pos2(row.left(), middle - name.size().y / 2.0), name, ETCHED);
+                let track = Rect::from_min_size(pos2(row.left(), row.top() + 26.0), vec2(row.width(), 4.0));
+                painter.rect_filled(track, 2.0, BENCH_LIT);
+                let filled = vec2(track.width() * share.clamp(0.0, 1.0), track.height());
+                painter.rect_filled(Rect::from_min_size(track.min, filled), 2.0, LAMP);
+                response.on_hover_text(&file.name);
+            }
+        });
     }
 
     /// Content that opens and closes by growing from nothing.

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use enigmatrix_core::{self as core, Event, Limits, Queue, Secret, Task};
 use zeroize::Zeroizing;
 
-use crate::jobs::{Files, Reporter};
+use crate::jobs::{FileBar, FileState, Files, Reporter};
 use crate::paths;
 use crate::services::{
     Field, How, Op, Problem, check_key, has_encrypted_name, output_name, readable_size, readable_time, rsa_path,
@@ -368,7 +368,7 @@ impl Bulk {
         let total: u64 = self.entries.iter().map(|e| e.weight).sum();
         let files = Files { count: self.len(), ..Files::default() };
         let live = Mutex::new(Live { files, active: BTreeMap::new(), work: 0 });
-        self.report(job, &live, total);
+        job.show(0, total, live.lock().unwrap().files.clone(), None);
 
         let queue = Queue::new(Limits { threads: self.cores, ..Limits::default() });
         let made = self.make_folders();
@@ -389,7 +389,10 @@ impl Bulk {
             let task = if self.how.force { task.force() } else { task };
             match queue.add(task) {
                 Ok(id) => drop(ids.insert(id, index)),
-                Err(e) => self.finished(&live, index, Err(e)),
+                Err(e) => {
+                    let bar = self.finished(&live, index, Err(e));
+                    report(job, &live, total, bar);
+                }
             }
         }
         queue.close();
@@ -398,23 +401,33 @@ impl Bulk {
         let disk_full = AtomicBool::new(false);
         queue.run(&|id, event| {
             let index = ids[&id];
-            match event {
-                Event::Started { .. } => drop(live.lock().unwrap().active.insert(index, (0, 0.0))),
+            let bar = match event {
+                Event::Started { .. } => {
+                    let mut live = live.lock().unwrap();
+                    let slot = (0..).find(|slot| live.active.values().all(|(_, bar)| bar.slot != *slot)).unwrap_or(0);
+                    let bar = self.bar(index, slot);
+                    live.active.insert(index, (0, bar.clone()));
+                    Some(bar)
+                }
                 Event::Progress { done, total } => {
                     let share = done as f64 / total.max(1) as f64;
                     let work = (self.entries[index].weight as f64 * share) as u64;
                     let mut live = live.lock().unwrap();
-                    let before = live.active.insert(index, (work, share as f32)).map_or(0, |(work, _)| work);
-                    live.work += work - before;
+                    let changed = live.active.get_mut(&index).map(|(before, bar)| {
+                        bar.share = share as f32;
+                        (work - std::mem::replace(before, work), bar.clone())
+                    });
+                    live.work += changed.as_ref().map_or(0, |(more, _)| *more);
+                    changed.map(|(_, bar)| bar)
                 }
                 Event::Finished(result) => {
                     if result.as_ref().is_err_and(|e| e.code() == "disk_full") {
                         disk_full.store(true, Relaxed);
                     }
-                    self.finished(&live, index, result);
+                    self.finished(&live, index, result)
                 }
-            }
-            self.report(job, &live, total);
+            };
+            report(job, &live, total, bar);
             // On a full disk, the others would only fail one after another.
             let stop = job.is_cancelled() || disk_full.load(Relaxed);
             if stop && !stopped.swap(true, Relaxed) {
@@ -466,15 +479,22 @@ impl Bulk {
         }
     }
 
-    fn finished(&self, live: &Mutex<Live>, index: usize, result: core::Result<core::Outcome>) {
+    fn bar(&self, index: usize, slot: usize) -> FileBar {
+        let name = paths::file_name(&self.entries[index].input);
+        FileBar { index, slot, name, share: 0.0, state: FileState::Working }
+    }
+
+    /// Count the file, and return its last bar if it ever had one or needs one.
+    fn finished(&self, live: &Mutex<Live>, index: usize, result: core::Result<core::Outcome>) -> Option<FileBar> {
         let entry = &self.entries[index];
         let mut live = live.lock().unwrap();
-        let before = live.active.remove(&index).map_or(0, |(work, _)| work);
+        let started = live.active.remove(&index);
+        if matches!(result, Err(core::Error::Cancelled)) {
+            // The total stays where it stopped.
+            return started.map(|(_, bar)| FileBar { state: FileState::Cancelled, ..bar });
+        }
+        let (before, mut bar) = started.unwrap_or_else(|| (0, self.bar(index, 0)));
         match result {
-            Err(core::Error::Cancelled) => {
-                live.work -= before;
-                return;
-            }
             Ok(result) => {
                 let mut outcome = self.outcome();
                 outcome.done += 1;
@@ -485,9 +505,7 @@ impl Bulk {
                 }
                 drop(outcome);
                 live.files.done += 1;
-                // The last one stays on show.
-                live.files.name = paths::file_name(&entry.input);
-                live.files.share = 1.0;
+                (bar.share, bar.state) = (1.0, FileState::Done);
             }
             Err(e) => {
                 let mut outcome = self.outcome();
@@ -495,18 +513,11 @@ impl Bulk {
                 outcome.failed.push((entry.input.clone(), e.to_string()));
                 drop(outcome);
                 live.files.failed += 1;
+                bar.state = FileState::Failed;
             }
         }
         live.work += entry.weight - before;
-    }
-
-    fn report(&self, job: &Reporter, live: &Mutex<Live>, total: u64) {
-        let mut live = live.lock().unwrap();
-        // Several run at once. The one that has been at it longest is shown until it's done.
-        if let Some((index, (_, share))) = live.active.first_key_value() {
-            (live.files.name, live.files.share) = (paths::file_name(&self.entries[*index].input), *share);
-        }
-        job.show(live.work, total, live.files.clone());
+        Some(bar)
     }
 
     /// The folders that were missing, outermost first.
@@ -526,14 +537,20 @@ impl Bulk {
     }
 }
 
+fn report(job: &Reporter, live: &Mutex<Live>, total: u64, changed: Option<FileBar>) {
+    let live = live.lock().unwrap();
+    let active = live.active.values().map(|(_, bar)| bar.clone()).collect();
+    job.show(live.work, total, Files { active, ..live.files.clone() }, changed);
+}
+
 fn were(files: usize) -> String {
     format!("{} {}", count(files), if files == 1 { "was" } else { "were" })
 }
 
 struct Live {
     files: Files,
-    /// Work done on, and share of, the files being worked on.
-    active: BTreeMap<usize, (u64, f32)>,
+    /// Work done on, and the bars of, the files being worked on.
+    active: BTreeMap<usize, (u64, FileBar)>,
     work: u64,
 }
 

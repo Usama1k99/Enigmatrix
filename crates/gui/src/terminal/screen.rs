@@ -46,6 +46,8 @@ pub struct Screen {
     /// Where the newest command's output starts.
     pub marker: Option<usize>,
     pub typing_effect: bool,
+    /// Stays in view below the lines, wherever they are scrolled to.
+    pub pinned: Option<String>,
     /// The first line that changed since the view last looked. New lines don't count.
     pub changed_from: Option<usize>,
     queue: VecDeque<Item>,
@@ -105,28 +107,30 @@ impl Screen {
     }
 
     /// A line `set_live` can rewrite. It's cut off, not wrapped, so it stays one row.
-    pub fn live(&mut self, text: &str) -> LiveId {
+    pub fn live(&mut self, text: &str, style: Style) -> LiveId {
         self.next_live += 1;
         let id = LiveId(self.next_live);
-        self.push(Item::Line(Line { live: Some(id), art: true, ..build(&[(text, Style::Muted)]) }));
+        self.push(Item::Line(Line { live: Some(id), art: true, ..build(&[(text, style)]) }));
         id
     }
 
-    pub fn set_live(&mut self, id: LiveId, text: &str) {
-        let new = Line { live: Some(id), art: true, ..build(&[(text, Style::Muted)]) };
+    /// False if it's gone, as the screen was cleared.
+    pub fn set_live(&mut self, id: LiveId, text: &str, style: Style) -> bool {
+        let new = Line { live: Some(id), art: true, ..build(&[(text, style)]) };
         if let Some(i) = self.lines.iter().rposition(|l| l.live == Some(id)) {
             self.lines[i] = new;
             self.changed(i);
-            return;
+            return true;
         }
         for item in &mut self.queue {
             if let Item::Line(line) = item
                 && line.live == Some(id)
             {
                 *line = new;
-                return;
+                return true;
             }
         }
+        false
     }
 
     fn changed(&mut self, line: usize) {
@@ -248,12 +252,12 @@ mod tests {
         let mut s = Screen::default();
         s.plain("a");
         s.mark();
-        let id = s.live("0%");
+        let id = s.live("0%", Style::Muted);
         s.plain("b");
-        s.set_live(id, "50%");
+        s.set_live(id, "50%", Style::Muted);
         assert_eq!((s.text().as_str(), s.marker), ("a\n50%\nb", Some(1)));
         s.clear();
-        s.set_live(id, "100%");
+        s.set_live(id, "100%", Style::Muted);
         assert_eq!((s.text().as_str(), s.marker), ("", None));
         assert_eq!(progress_bar(5, 12), format!("[{}{}]   42%", "█".repeat(10), "·".repeat(14)));
     }

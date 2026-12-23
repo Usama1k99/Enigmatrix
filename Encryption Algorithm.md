@@ -105,6 +105,7 @@ combined here follows common practice (encrypt, then authenticate), but hasn't b
 ## 8. How it is computed
 
 - **Encrypting and tagging** go in steps of 64 KiB, so that the data is still in the processor's cache for the second.
+- **ChaCha20** uses AVX-512, AVX2 or SSE2, whichever is the best that the processor has. The result is the same.
 - **The block size** was measured from 64 KiB to 4 MiB. Smaller blocks than 512 KiB are slower on Windows with several
   threads, and larger ones than 1 MiB gain next to nothing for more memory. 1 MiB adds 0.0015% to a file.
 - **Memory.** Blocks are transformed in place, one per thread. The 19 MB for the password are needed for a moment

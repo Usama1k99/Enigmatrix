@@ -521,11 +521,15 @@ fn many_files_round_trip() {
     assert!(asked.contains("Encrypt 4 files? (y/n)"), "{asked}");
     assert!(!b.dir.join("out").exists(), "nothing happens before the answer");
     let out = b.run("y");
-    // Two lines, however many files there are.
-    let bars = |start: &str| out.lines().filter(|l| l.starts_with(start)).count();
-    assert_eq!((bars("File "), bars("Total ")), (1, 1), "{out}");
-    let total = out.lines().find(|l| l.starts_with("Total ")).unwrap();
-    assert!(total.contains("100") && total.ends_with("4 of 4 files"), "{total}");
+    // Every file keeps its own bar, and the total comes last.
+    let bars: Vec<_> = out.lines().filter(|l| l.contains('█')).collect();
+    assert_eq!(bars.len(), 5, "{out}");
+    for (name, _) in files {
+        let name = name.rsplit('/').next().unwrap();
+        assert!(bars[..4].iter().any(|l| l.ends_with(&format!("100%  {name}"))), "{name}: {out}");
+    }
+    assert!(bars[4].starts_with("Total ") && bars[4].ends_with("100%  4 of 4 files"), "{out}");
+    assert!(b.screen.pinned.is_none());
     assert_eq!(names(b.dir.join("out")), ["a.txt.emx", "big.bin.emx", "empty.txt.emx", "sub"]);
     let opened = core::decrypt_bytes(b.read("out/big.bin.emx"), core::Secret::Key(b"secret key"), 2).unwrap();
     assert!(opened == b.read("in/big.bin"), "differs from the core");
@@ -582,6 +586,7 @@ fn one_bad_file_does_not_stop_the_others() {
     assert_eq!(names(b.dir.join("in")), ["a.txt", "a.txt.emx", "c.txt", "c.txt.emx"]);
     let shown = b.screen.text();
     assert!(shown.contains("b.txt: ") && shown.contains("Encrypted 2 files"), "{shown}");
+    assert!(shown.contains("0%  b.txt  failed") && shown.contains("2 of 3 files, 1 failed"), "{shown}");
     assert!(b.panel.problem(Field::General).unwrap().contains("1 of 3 files couldn't be encrypted"));
     assert_eq!(b.meter.as_ref().unwrap().state, MeterState::Failed);
 }
@@ -602,10 +607,25 @@ fn cancelling_many_keeps_the_finished_ones() {
         b.poll();
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Some of the big ones are under way, each in a place of its own.
+    let started = Instant::now();
+    while b.meter.as_ref().unwrap().files.as_ref().is_none_or(|f| f.active.len() < 2) {
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", b.screen.text());
+        b.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut slots: Vec<_> = b.meter.as_ref().unwrap().files.as_ref().unwrap().active.iter().map(|f| f.slot).collect();
+    slots.sort();
+    slots.dedup();
+    assert!(slots.len() >= 2 && slots.iter().all(|s| *s < 4), "{slots:?}");
+    assert!(b.screen.pinned.as_ref().unwrap().starts_with("Total "));
+    // Clearing the terminal doesn't lose the bars of the files under way.
+    b.screen.clear();
     b.cancel_job();
     b.wait();
     let shown = b.screen.text();
     assert!(shown.contains("Cancelled. 1 file finished before that"), "{shown}");
+    assert!(shown.contains(".bin  cancelled") && b.screen.pinned.is_none(), "{shown}");
     assert_eq!(names(b.dir.join("out")), ["a.txt.emx"], "no halves and no empty folders");
 }
 
