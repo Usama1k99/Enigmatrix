@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   bench:
+    strategy: { matrix: { machine: [1, 2] } }
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -16,8 +17,8 @@ jobs:
       - run: cd before && cargo build --release -p enigmatrix-cli
       - shell: bash
         run: |
-          E="3.2.0=before/target/release/enigmatrix-cli.exe new=target/release/enigmatrix-cli.exe"
-          for m in "" --encrypt; do
-            python crates/cli/bench.py --mb 1024 --threads 1,4 $m $E 2>/dev/null
-            for b in 200x3 10x100 1024,9x75; do python crates/cli/bench.py --batch $b $m $E 2>/dev/null | grep -v "processes x"; done
-          done
+          O=before/target/release/enigmatrix-cli.exe; N=target/release/enigmatrix-cli.exe
+          sed -i 's/{max(t\[0\] for t in times):.2f}s/{" ".join(f"{t[0]:.2f}" for t in times)}/' crates/cli/bench.py
+          for i in 1 2; do for m in "" --encrypt; do
+            python crates/cli/bench.py --batch 10x100 --rounds 6 $m old-a=$O new-1:format=1=$N new-2=$N old-b=$O 2>/dev/null | grep -v "processes x"
+          done; done
