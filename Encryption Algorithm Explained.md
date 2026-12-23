@@ -204,7 +204,7 @@ and there are no 1 MiB subkeys to keep in memory. The [changelog](CHANGELOG.md) 
 
 ## What it can't do
 
-- **A short password stays a weak password.** Argon2id makes guessing thousands of times slower, but `1234` is among
+- **A short password stays a weak password.** Argon2id makes guessing a great deal slower, but `1234` is among
   the first guesses. One more random character helps more than any setting. Four or five random words are good.
 - **The size of your file is visible**, though not its contents or its name.
 - **A forgotten password is gone.** There's no back door.
