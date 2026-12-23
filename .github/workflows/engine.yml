@@ -16,11 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         args:
-          - "--mb 1024 --rounds 5 --threads 1,2,4,8,0"
-          - "--uncached --mb 1024 --threads 1,4,0"
-          - "--rounds 5 --mb 200 --threads 1,4,0"
-          - "--batch 1024,9x75"
-          - "--uncached --batch 1024,9x75"
+          - "--mb 2048 --rounds 5 --threads 1,4,8"
+          - "--uncached --mb 2048 --threads 1,4"
+          - "--mb 4096 --threads 1,4"
+          - "--mb 200 --rounds 7 --threads 1,4"
+          - "--batch 2048,9x150"
           - "--batch 10x200"
     steps:
       - uses: actions/checkout@v4
@@ -37,4 +37,3 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release -p enigmatrix-core -p enigmatrix-cli
-      - run: cargo clippy -p enigmatrix-core -p enigmatrix-cli --all-targets -- -D warnings

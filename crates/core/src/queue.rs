@@ -29,7 +29,7 @@ use crate::{BLOCK_SIZE, Cipher, Direction, Error, Header, PrivateKey, PublicKey,
 /// Files at a time when the caller doesn't say.
 const DEFAULT_FILES: usize = 4;
 /// What the program needs besides its block buffers.
-const BASE_MEMORY: usize = 6 << 20;
+const BASE_MEMORY: usize = 4 << 20;
 
 /// How much a [`Queue`] may use at once.
 #[derive(Clone, Copy, Debug, Default)]
@@ -624,21 +624,20 @@ impl State {
 }
 
 impl Plan {
+    /// The fastest arrangement within the memory limit.
     fn new(limits: &Limits) -> Self {
-        let mut plan = Plan { lanes: 1, threads: 1, buffers: 0 };
-        // Wider hashing gains more than another thread, for the same memory.
-        for lanes in Cipher::lane_counts() {
-            if limits.memory == 0 {
-                plan = Plan { lanes, threads: usize::MAX, buffers: usize::MAX };
-                continue;
-            }
-            let blocks = limits.memory.saturating_sub(BASE_MEMORY) / BLOCK_SIZE;
-            let threads = blocks / (lanes + 2);
-            if threads > 0 {
-                plan = Plan { lanes, threads, buffers: blocks - threads * lanes };
-            }
+        if limits.memory == 0 {
+            let lanes = Cipher::lane_counts().last().expect("at least one");
+            return Plan { lanes, threads: usize::MAX, buffers: usize::MAX };
         }
-        plan
+        let blocks = limits.memory.saturating_sub(BASE_MEMORY) / BLOCK_SIZE;
+        let plans = Cipher::lane_counts().filter_map(|lanes| {
+            let threads = blocks / (lanes + 2);
+            (threads > 0).then(|| Plan { lanes, threads, buffers: blocks - threads * lanes })
+        });
+        // A thread with 1, 4 or 8 lanes does about 300, 600 or 1000 MB/s.
+        let speed = |plan: &Plan| plan.threads.min(thread_count(limits.threads)) * (plan.lanes + 2);
+        plans.max_by_key(speed).unwrap_or(Plan { lanes: 1, threads: 1, buffers: 0 })
     }
 }
 
@@ -807,6 +806,24 @@ mod tests {
             }
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_disk_gets_few_threads() {
+        let threads = |read, transform, write| Pace([read, transform, write]).threads(true);
+        assert_eq!(threads(0.010, 0.001, 0.010), 4, "the disk takes most of the time");
+        assert_eq!(threads(0.0001, 0.0009, 0.0002), 7, "the CPU does");
+        assert_eq!(threads(0.001, 0.0, 0.0), 2, "not known yet");
+    }
+
+    #[test]
+    fn memory_limits() {
+        for megabytes in 1..200 {
+            let plan = Plan::new(&Limits { memory: megabytes << 20, ..Limits::default() });
+            assert!(plan.threads > 0);
+            // The three blocks are the least that works.
+            assert!(plan.threads * plan.lanes + plan.buffers <= megabytes.saturating_sub(4).max(3), "{megabytes} MB");
+        }
     }
 
     #[test]
