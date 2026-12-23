@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use enigmatrix_core as core;
 use serde_json::json;
 
-use crate::app::{App, MeterState, WindowRequest};
+use crate::app::{ALERT_TIME, App, MeterState, WindowRequest};
 use crate::services::{Field, Op, readable_size, readable_time, suggest_output};
 use crate::settings::{Settings, UiMode, WindowMode};
 
@@ -84,6 +84,20 @@ impl Bench {
     fn read(&self, name: &str) -> Vec<u8> {
         fs::read(self.dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}\n{}", self.app.screen.text()))
     }
+}
+
+#[test]
+fn alerts_go_away() {
+    let mut b = Bench::new("alerts");
+    b.panel_generate_key();
+    b.poll();
+    assert!(b.toast.is_some());
+    // Also with the panel folded, where they aren't drawn.
+    b.ui_mode = UiMode::Terminal;
+    b.toast.as_mut().unwrap().shown -= ALERT_TIME;
+    b.poll();
+    assert!(b.toast.is_none());
+    assert_eq!(b.panel.key.len(), 24);
 }
 
 #[test]

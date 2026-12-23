@@ -34,7 +34,7 @@ ones, and say so; use `--format 1` for files that they have to open.
 
 ## [3.2.0] - 2026-12-23
 
-A faster engine on Windows, and many files at once. The file format is unchanged.
+A faster engine on Windows, many files at once, and a new title bar in the app. The file format is unchanged.
 
 ### Added
 
@@ -42,16 +42,20 @@ A faster engine on Windows, and many files at once. The file format is unchanged
 * **Change the number of threads while it runs**, also for a single file, with `--commands`.
 * `--max-memory` limits the memory used.
 * Errors in `--json` output have a `code` that programs can test, next to the message.
+* **A title bar of our own** in the app's style, with minimize, maximize and close on the right in Mac colours. Drag it to move the window, or double-click it to maximize.
+* Rounded window corners on Windows 11.
 
 ### Changed
 
 * **More threads no longer make Windows slower.** Blocks written out of order made Windows fill the gaps with zeros first, so 8 threads took twice as long as one. They are now written in order.
 * `--cores` is an upper limit. Fewer threads run when the disk is what limits the speed, and never more than the computer has cores.
 * After Ctrl+C the exit code is 130, and `--json` reports `cancelled`.
+* Pop-up alerts go away after 2 seconds, even with the pointer over them.
 
 ### Fixed
 
 * **Stopping leaves nothing behind.** The unfinished output is removed after Ctrl+C or a request to end. On Windows and Linux the system removes it even if the program is killed.
+* The saved fullscreen mode is used when the app starts.
 
 ## [3.1.0] - 2026-12-23
 

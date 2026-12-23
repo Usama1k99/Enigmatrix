@@ -1015,6 +1015,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "num-traits",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "unicode-width",

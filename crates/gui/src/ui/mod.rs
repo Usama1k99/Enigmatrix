@@ -1,10 +1,11 @@
-//! The window: the bench, the panel and the terminal.
+//! The window: the title bar, the bench, the panel and the terminal.
 
 mod console;
 mod icons;
 mod rail;
 mod relief;
 pub mod theme;
+mod titlebar;
 mod widgets;
 
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use eframe::egui::{self, Key, Modifiers, Rect, Ui, ViewportCommand, pos2, vec2};
 
 use self::console::{Console, prompt_id};
 use self::rail::{FOLDED, Rail, WIDTH};
+use self::titlebar::TitleBar;
 use self::widgets::Ux;
 use crate::app::{App, WindowRequest};
 use crate::jobs::Wake;
@@ -117,6 +119,7 @@ pub struct View {
     app: App,
     file: Option<PathBuf>,
     ux: Ux,
+    title: TitleBar,
     rail: Rail,
     console: Console,
     dialogs: Dialogs,
@@ -133,6 +136,7 @@ impl View {
             mode: app.ui_mode,
             app,
             file,
+            title: TitleBar::new(),
             rail: Rail::default(),
             console: Console::default(),
             dialogs: Dialogs { open: None, wake },
@@ -207,10 +211,11 @@ impl View {
     }
 }
 
+/// Sizes include our own title bar.
 pub fn window_size(mode: WindowMode) -> Option<egui::Vec2> {
     match mode {
-        WindowMode::Normal => Some(vec2(1200.0, 800.0)),
-        WindowMode::Small => Some(vec2(1200.0, 700.0)),
+        WindowMode::Normal => Some(vec2(1200.0, 830.0)),
+        WindowMode::Small => Some(vec2(1200.0, 730.0)),
         _ => None,
     }
 }
@@ -237,13 +242,16 @@ impl eframe::App for View {
         self.window_requests(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.title.shape(&ctx, frame);
         self.shortcuts(&ctx);
         self.dropped(&ctx);
         let window = ctx.content_rect();
         ui.painter().rect_filled(window, 0.0, theme::BENCH);
-        let area = window.shrink2(vec2(22.0, 20.0));
+        const MARGIN: f32 = 22.0;
+        let top = window.top() + titlebar::HEIGHT + 4.0;
+        let area = Rect::from_min_max(pos2(window.left() + MARGIN, top), window.max - vec2(MARGIN, 20.0));
         let app = &mut self.app;
         if std::mem::replace(&mut self.mode, app.ui_mode) != app.ui_mode && app.ui_mode == UiMode::Terminal {
             ctx.memory_mut(|m| m.request_focus(prompt_id()));
@@ -254,6 +262,7 @@ impl eframe::App for View {
         let terminal = Rect::from_min_max(pos2(rail.right() + 18.0, area.top()), area.max);
         self.rail.show(ui, rail, app, &self.ux, &mut self.dialogs);
         self.console.show(ui, terminal, app, &self.ux);
+        self.title.show(ui, window, MARGIN, &self.ux);
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

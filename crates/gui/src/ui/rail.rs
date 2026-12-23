@@ -1,7 +1,7 @@
 //! The side panel: file, key, RSA key, run, from top to bottom.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, Align, Id, Layout, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 use enigmatrix_core::{KeyKind, MIN_KEY_LEN, encrypted_size};
@@ -10,7 +10,7 @@ use super::icons::{self, Icon};
 use super::theme::{self, ETCHED, FAULT, LAMP, PATINA, VERIFIED, WELL, alpha, mix};
 use super::widgets::{Button, FieldStyle, Kind, Ux, elided, label, lit_rim, trouble, two_rows};
 use super::{Ask, Dialogs};
-use crate::app::{App, Chosen, MeterState, ToastKind};
+use crate::app::{ALERT_TIME, App, Chosen, MeterState, ToastKind};
 use crate::paths::file_name;
 use crate::platform;
 use crate::services::{Field, Op, readable_size};
@@ -21,7 +21,6 @@ pub const FOLDED: f32 = 64.0;
 /// How far down the file card the name sits.
 const NAME_ALONE: f32 = 28.0;
 const NAME_WITH_STATUS: f32 = 18.0;
-const TOAST_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct Rail {
@@ -77,8 +76,6 @@ impl Rail {
     }
 
     fn fields(&mut self, ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
-        indented(ui, 6.0, |ui| label(ui, "Enigmatrix", theme::bold(20.0), ETCHED));
-        ui.add_space(4.0);
         let sides = [(Icon::Panel, "Panel"), (Icon::Terminal, "Terminal")];
         if let Some(terminal) = ux.rocker(ui, sides, app.ui_mode == UiMode::Terminal) {
             app.ui_mode = if terminal { UiMode::Terminal } else { UiMode::Gui };
@@ -230,7 +227,7 @@ impl Rail {
     fn run(&mut self, ui: &mut Ui, app: &mut App, ux: &Ux) {
         if let Some(meter) = &app.meter {
             let finished = meter.state != MeterState::Running;
-            let left = Duration::from_millis(2400).saturating_sub(meter.changed.elapsed());
+            let left = ALERT_TIME.saturating_sub(meter.changed.elapsed());
             if finished && !left.is_zero() {
                 ui.ctx().request_repaint_after(left);
             }
@@ -519,14 +516,15 @@ fn toast(ui: &mut Ui, rail: Rect, app: &mut App, ux: &Ux) {
     let id = Id::unique("toast");
     let mut dismiss = false;
     let Some(toast) = &app.toast else { return };
-    let left = TOAST_TIME.saturating_sub(toast.shown.elapsed());
+    let left = ALERT_TIME.saturating_sub(toast.shown.elapsed());
     let age = toast.shown.elapsed().as_secs_f32();
     // Rises over the first 200 ms and sinks over the last.
     let t = if ux.motion { (age / 0.2).min(left.as_secs_f32() / 0.2).clamp(0.0, 1.0) } else { 1.0 };
     if t < 1.0 {
         ctx.request_repaint();
     } else {
-        ctx.request_repaint_after(left.saturating_sub(Duration::from_millis(200)));
+        let sinking = if ux.motion { Duration::from_millis(200) } else { Duration::ZERO };
+        ctx.request_repaint_after(left.saturating_sub(sinking));
     }
     let width = rail.width() - 32.0;
     let room = if toast.folder.is_some() { 116.0 } else { 88.0 };
@@ -561,14 +559,7 @@ fn toast(ui: &mut Ui, rail: Rect, app: &mut App, ux: &Ux) {
             }
         }
     });
-    // Reading it keeps it there.
-    let over = ctx.pointer_latest_pos().is_some_and(|p| Rect::from_min_size(at, vec2(width, height)).contains(p));
-    if dismiss || left.is_zero() {
+    if dismiss {
         app.toast = None;
-    } else if over
-        && t >= 1.0
-        && let Some(toast) = &mut app.toast
-    {
-        toast.shown = Instant::now() - Duration::from_millis(2500);
     }
 }
