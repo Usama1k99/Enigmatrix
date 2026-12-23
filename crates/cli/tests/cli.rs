@@ -111,8 +111,7 @@ fn finished<'a>(events: &'a [Value], id: &str) -> &'a Value {
 }
 
 fn names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> =
-        fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     names
 }
@@ -124,7 +123,7 @@ fn batch_of_many_files() {
     let mut encrypt = Batch::start(&["--cores", "3", "--files", "2", "--max-memory", "40M"]);
     for size in sizes {
         let plain = dir.join(format!("{size}"));
-        fs::write(&plain, (0..size).map(|i| (i * 7 >> 3) as u8).collect::<Vec<_>>()).unwrap();
+        fs::write(&plain, (0..size).map(|i| ((i * 7) >> 3) as u8).collect::<Vec<_>>()).unwrap();
         encrypt.add(&size.to_string(), "encrypt", &plain, &dir.join(format!("{size}.enx")));
     }
     encrypt.add("missing", "encrypt", &dir.join("missing"), &dir.join("missing.enx"));
@@ -139,9 +138,10 @@ fn batch_of_many_files() {
     assert_eq!(finished(&events, "plain")["code"], "not_encrypted");
     assert_eq!(events.iter().filter(|e| e["event"] == "error" && e["code"] == "bad_command").count(), 2);
     assert_eq!(events.last().unwrap(), &json!({"event": "end", "succeeded": 7, "failed": 2, "cancelled": 0}));
-    let percents: Vec<u64> = (events.iter().filter(|e| e["event"] == "progress" && e["id"] == sizes[6].to_string()))
-        .map(|e| e["percent"].as_u64().unwrap())
-        .collect();
+    let percents: Vec<u64> =
+        (events.iter().filter(|e| e["event"] == "progress" && e["id"] == json!(sizes[6].to_string())))
+            .map(|e| e["percent"].as_u64().unwrap())
+            .collect();
     assert!(percents.is_sorted() && percents.last() == Some(&100), "{percents:?}");
 
     let mut decrypt = Batch::start(&[]);
@@ -183,9 +183,15 @@ fn batch_cancel_and_stop() {
         assert_eq!((&result["id"], &result["code"]), (&json!(id), &json!("cancelled")));
     }
     // Files can be added while it runs, here with their own key.
-    batch.send(json!({"command": "add", "mode": "encrypt", "input": small, "output": dir.join("1.enx"), "key": "test key"}));
+    batch.send(
+        json!({"command": "add", "mode": "encrypt", "input": small, "output": dir.join("1.enx"), "key": "test key"}),
+    );
     assert_eq!(batch.wait("finished")["id"], json!(dir.join("1.enx")), "the output is the default id");
-    assert!(run(&["decrypt", "-i", text(&dir.join("1.enx")), "-o", text(&dir.join("s")), "-k", "test key"]).status.success());
+    assert!(
+        run(&["decrypt", "-i", text(&dir.join("1.enx")), "-o", text(&dir.join("s")), "-k", "test key"])
+            .status
+            .success()
+    );
     assert_eq!(fs::read(dir.join("s")).unwrap(), b"small");
 
     batch.add("2", "encrypt", &big, &old);

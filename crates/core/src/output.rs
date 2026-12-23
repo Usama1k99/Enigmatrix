@@ -88,8 +88,8 @@ fn temp_beside(path: &Path) -> Result<(PathBuf, File)> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Foundation::GENERIC_WRITE;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_SEQUENTIAL_SCAN};
-        options.access_mode(GENERIC_WRITE | DELETE).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+        use windows_sys::Win32::Storage::FileSystem::DELETE;
+        options.access_mode(GENERIC_WRITE | DELETE);
     }
     let made = beside(path, |temp| options.open(temp))?;
     #[cfg(windows)]
@@ -145,13 +145,7 @@ fn give_name(file: &File, path: &Path) -> Result<PathBuf> {
         let target = CString::new(temp.as_os_str().as_bytes())?;
         // SAFETY: both paths are valid C strings.
         let result = unsafe {
-            libc::linkat(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::AT_SYMLINK_FOLLOW,
-            )
+            libc::linkat(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, target.as_ptr(), libc::AT_SYMLINK_FOLLOW)
         };
         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     })?;

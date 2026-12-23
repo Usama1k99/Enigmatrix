@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -190,9 +192,11 @@ impl Secret<'_> {
     }
 }
 
-/// 0 means every core.
+/// 0 means every core. More threads than that would only take memory.
 pub(crate) fn thread_count(asked: usize) -> usize {
-    if asked > 0 { asked } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    if asked > 0 { asked.min(cores) } else { cores }
 }
 
 #[cfg(test)]

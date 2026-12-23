@@ -11,7 +11,7 @@
 //! help and a changed limit takes effect within milliseconds.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,6 @@ use crate::{BLOCK_SIZE, Cipher, Direction, Error, Header, PrivateKey, PublicKey,
 
 /// Files at a time when the caller doesn't say.
 const DEFAULT_FILES: usize = 4;
-/// Buffers per thread, on average, before early blocks have to wait.
-const BUFFERS: usize = 8;
 /// What the program needs besides its block buffers.
 const BASE_MEMORY: usize = 6 << 20;
 
@@ -99,6 +97,8 @@ pub struct Queue {
     /// A block was written, which may let an early one go ahead.
     written: Condvar,
     plan: Plan,
+    /// Write the blocks of a file in order. Windows needs it, others are faster without.
+    ordered: bool,
 }
 
 /// What follows from the memory limit.
@@ -106,7 +106,7 @@ struct Plan {
     /// Blocks a thread hashes side by side, with a subkey in memory for each.
     lanes: usize,
     threads: usize,
-    /// Block buffers over all files, not counting the one each file is writing.
+    /// Block buffers over all files, besides one for the next block of each.
     buffers: usize,
 }
 
@@ -176,15 +176,15 @@ impl Pace {
         *old = if *old == 0.0 { seconds } else { *old * 0.9 + seconds * 0.1 };
     }
 
-    /// Threads that keep the disk busy. A file can't be written, nor on Windows read,
-    /// by two threads at once, so more would only wait for it.
-    fn threads(&self) -> usize {
-        if !knob("ENX_PACE") { return usize::MAX }
+    /// Threads that keep the disk busy; more would only wait for it.
+    fn threads(&self, ordered: bool) -> usize {
         let [read, transform, write] = self.0;
         if write == 0.0 {
-            return usize::MAX;
+            return 2; // enough to find out
         }
-        ((read + transform + write) / read.max(write).max(1e-9)).ceil() as usize * if knob("ENX_ORDER") { 1 } else { 2 } + 1
+        let useful = ((read + transform + write) / read.max(write).max(1e-9)).ceil() as usize;
+        // Where threads don't take turns to write, two can share the disk.
+        if ordered { useful + 1 } else { 2 * useful + 1 }
     }
 }
 
@@ -204,6 +204,7 @@ impl Queue {
     pub fn new(limits: Limits) -> Self {
         Queue {
             plan: Plan::new(&limits),
+            ordered: cfg!(windows),
             changed: Condvar::new(),
             written: Condvar::new(),
             state: Mutex::new(State {
@@ -301,9 +302,33 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The most useful thing to do now, if a thread may do it.
+    fn next(&self, state: &State) -> Option<Step> {
+        if let Some(id) = state.dropped.first() {
+            return Some(Step::Dropped(*id));
+        }
+        if let Some(file) = state.active.iter().find(|f| f.threads == 0 && f.failure.is_some()) {
+            return Some(Step::Clear(file.id));
+        }
+        if state.working >= state.thread_limit(&self.plan) {
+            return None;
+        }
+        // Help the files under way first. Another one starts only if they can't use the
+        // thread, because a disk is fastest when it serves few files.
+        let next = (state.active.iter())
+            .filter(|f| f.failure.is_none() && f.next < f.job.blocks && f.threads < f.pace.threads(self.ordered))
+            .min_by_key(|f| f.threads);
+        if let Some(file) = next {
+            return Some(Step::Blocks(file.id));
+        }
+        let files = if state.limits.files == 0 { DEFAULT_FILES } else { state.limits.files };
+        let room = state.active.len() + state.busy_files.len() < files;
+        (room && !state.waiting.is_empty()).then_some(Step::Start)
+    }
+
     /// Call after anything that may have made work available.
     fn wake<'s>(&'s self, state: &mut State, scope: &'s Scope<'s, '_>, listener: Listener<'s>) {
-        if state.next(&self.plan).is_none() {
+        if self.next(state).is_none() {
             return;
         }
         if state.idle > 0 {
@@ -334,7 +359,7 @@ impl Queue {
                 self.changed.notify_all();
                 return;
             }
-            let Some(step) = state.next(&self.plan) else {
+            let Some(step) = self.next(&state) else {
                 state.idle += 1;
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
                 state.idle -= 1;
@@ -432,7 +457,7 @@ impl Queue {
             if let Err(e) = result {
                 file.failure.get_or_insert(e);
             }
-            if knob("ENX_ORDER") {
+            if self.ordered {
                 file.ready.insert(index, data);
                 self.write_ready(state, id, &job, listener);
             } else {
@@ -462,7 +487,7 @@ impl Queue {
             if file.failure.is_some() {
                 return Err(Error::Cancelled);
             }
-            let next = file.written == index || !knob("ENX_ORDER");
+            let next = file.written == index || !self.ordered;
             if next || state.used < state.buffer_limit(&self.plan) {
                 break;
             }
@@ -569,7 +594,8 @@ impl State {
     }
 
     fn buffer_limit(&self, plan: &Plan) -> usize {
-        (std::env::var("ENX_BUF").map_or(BUFFERS, |b| b.parse().unwrap()) * self.thread_limit(plan)).min(plan.buffers)
+        // More of them made nothing faster.
+        self.thread_limit(plan).min(plan.buffers)
     }
 
     fn finished(&self) -> bool {
@@ -595,30 +621,6 @@ impl State {
         self.cancelled.retain(|c| *c != id);
         self.cancelled.len() != before
     }
-
-    /// The most useful thing to do now, if a thread may do it.
-    fn next(&self, plan: &Plan) -> Option<Step> {
-        if let Some(id) = self.dropped.first() {
-            return Some(Step::Dropped(*id));
-        }
-        if let Some(file) = self.active.iter().find(|f| f.threads == 0 && f.failure.is_some()) {
-            return Some(Step::Clear(file.id));
-        }
-        if self.working >= self.thread_limit(plan) {
-            return None;
-        }
-        // Help the files under way first. Another one starts only if they can't use the
-        // thread, because a disk is fastest when it serves few files.
-        let next = (self.active.iter())
-            .filter(|f| f.failure.is_none() && f.next < f.job.blocks && f.threads < f.pace.threads())
-            .min_by_key(|f| f.threads);
-        if let Some(file) = next {
-            return Some(Step::Blocks(file.id));
-        }
-        let files = if self.limits.files == 0 { DEFAULT_FILES } else { self.limits.files };
-        let room = self.active.len() + self.busy_files.len() < files;
-        (room && !self.waiting.is_empty()).then_some(Step::Start)
-    }
 }
 
 impl Plan {
@@ -642,14 +644,7 @@ impl Plan {
 
 impl Job {
     fn open(task: Task, lanes: usize) -> Result<Self> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        if knob("ENX_SEQ") { std::os::windows::fs::OpenOptionsExt::custom_flags(
-            &mut options,
-            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN,
-        ); }
-        let source = options.open(&task.input)?;
+        let source = File::open(&task.input)?;
         let block = BLOCK_SIZE as u64;
         if let Work::Encrypt { key, rsa } = &task.work {
             let size = source.metadata()?.len();
@@ -758,4 +753,123 @@ fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn knob(name: &str) -> bool { std::env::var(name).map_or(true, |v| v != "0") }
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use super::*;
+    use crate::decrypt_bytes;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("enigmatrix-queue-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn any_order_limit_and_memory_give_the_same_files() {
+        let dir = folder("same");
+        let sizes = [0, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 13 * BLOCK_SIZE + 5];
+        for ordered in [true, false] {
+            for (threads, files, memory) in [(1, 1, 1), (3, 2, 12 << 20), (8, 9, 40 << 20), (0, 0, 0)] {
+                let mut queue = Queue::new(Limits { threads, files, memory });
+                queue.ordered = ordered;
+                let mut names = HashMap::new();
+                for size in sizes {
+                    let (input, output) = (dir.join(format!("{size}")), dir.join(format!("{size}.enx")));
+                    fs::write(&input, (0..size).map(|i| ((i * 7) >> 3) as u8).collect::<Vec<_>>()).unwrap();
+                    names.insert(queue.add(Task::encrypt(&input, &output, b"test key", None)).unwrap(), size);
+                }
+                queue.close();
+                let done = Mutex::new(HashMap::new());
+                queue.run(&|id, event| {
+                    let mut done = done.lock().unwrap();
+                    match event {
+                        Event::Started { blocks } => assert_eq!(done.insert(id, (0, blocks)), None),
+                        Event::Progress { done: now, total } => {
+                            let before = done.insert(id, (now, total)).unwrap();
+                            assert_eq!(before, (now - 1, total), "every block is reported once, in order");
+                        }
+                        Event::Finished(result) => {
+                            result.unwrap();
+                            assert_eq!(done[&id].0, done[&id].1);
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(done.into_inner().unwrap().len(), sizes.len());
+                for size in sizes {
+                    let encrypted = fs::read(dir.join(format!("{size}.enx"))).unwrap();
+                    let plain = decrypt_bytes(encrypted, Secret::Key(b"test key"), 0).unwrap();
+                    assert!(plain == fs::read(dir.join(format!("{size}"))).unwrap(), "{size} bytes");
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn limits_change_while_it_runs() {
+        let dir = folder("limits");
+        let input = dir.join("big");
+        File::create(&input).unwrap().set_len(400 * BLOCK_SIZE as u64).unwrap();
+        let queue = Queue::new(Limits { threads: 1, ..Limits::default() });
+        queue.add(Task::encrypt(&input, &dir.join("out"), b"test key", None)).unwrap();
+        queue.close();
+        let working = Mutex::new((0, 0));
+        queue.run(&|_, event| {
+            if let Event::Progress { done, .. } = event {
+                let now = queue.lock().working;
+                let mut most = working.lock().unwrap();
+                match done {
+                    ..100 => most.0 = now.max(most.0),
+                    100 => queue.set_threads(3),
+                    101..250 => most.1 = now.max(most.1),
+                    250 => queue.set_threads(1),
+                    // By now the others have finished what they had.
+                    300.. => assert_eq!(now, 1),
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(working.into_inner().unwrap(), (1, thread_count(3)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_or_cancelled_file_leaves_the_others_alone() {
+        let dir = folder("failure");
+        let input = dir.join("big");
+        File::create(&input).unwrap().set_len(60 * BLOCK_SIZE as u64).unwrap();
+        for ordered in [true, false] {
+            let mut queue = Queue::new(Limits { files: 3, ..Limits::default() });
+            queue.ordered = ordered;
+            let add = |input: &Path, output| queue.add(Task::encrypt(input, &dir.join(output), b"test key", None));
+            let good = add(&input, "good").unwrap();
+            let cancelled = add(&input, "cancelled").unwrap();
+            let missing = add(&dir.join("missing"), "missing.enx").unwrap();
+            let waiting = add(&input, "waiting").unwrap();
+            assert!(matches!(add(&input, "good"), Err(Error::OutputInUse)));
+            queue.close();
+            queue.cancel(waiting);
+            let results = Mutex::new(HashMap::new());
+            queue.run(&|id, event| {
+                if let Event::Finished(result) = event {
+                    results.lock().unwrap().insert(id, result.map_err(|e| e.code()));
+                } else if matches!(event, Event::Progress { done: 5, .. }) && id == cancelled {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            let results = results.into_inner().unwrap();
+            assert_eq!(results[&good], Ok(()));
+            assert_eq!(results[&cancelled], Err("cancelled"));
+            assert_eq!(results[&waiting], Err("cancelled"));
+            assert_eq!(results[&missing], Err("io"));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "only the input and the good output");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

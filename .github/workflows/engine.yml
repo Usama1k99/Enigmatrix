@@ -1,10 +1,13 @@
 name: Engine
+
 on:
   push:
     branches: ["claude/**"]
     paths: ["crates/core/**", "crates/cli/**", ".github/workflows/engine.yml"]
+
 permissions:
   contents: read
+
 jobs:
   bench:
     runs-on: windows-latest
@@ -13,10 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         args:
-          - "--mb 1024 --rounds 5 --threads 1,2,4,8 b1:ENX_BUF=1=$NEW b2:ENX_BUF=2=$NEW b4=$NEW b2-noseq:ENX_BUF=2:ENX_SEQ=0=$NEW"
-          - "--uncached --mb 1024 --rounds 5 --threads 1,2,4,8 b2:ENX_BUF=2=$NEW b2-nopace:ENX_BUF=2:ENX_PACE=0=$NEW b2-noseq:ENX_BUF=2:ENX_SEQ=0=$NEW"
-          - "--batch 1024,9x75 --rounds 3 3.0.0=$OLD b2:ENX_BUF=2=$NEW"
-          - "--batch 60x5 --rounds 3 3.0.0=$OLD b2:ENX_BUF=2=$NEW"
+          - "--mb 1024 --rounds 5 --threads 1,2,4,8,0"
+          - "--uncached --mb 1024 --threads 1,4,0"
+          - "--rounds 5 --mb 200 --threads 1,4,0"
+          - "--batch 1024,9x75"
+          - "--uncached --batch 1024,9x75"
+          - "--batch 10x200"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -25,11 +30,11 @@ jobs:
       - run: cargo build --release -p enigmatrix-cli --manifest-path old/Cargo.toml
       - shell: bash
         run: |
-          OLD=old/target/release/enigmatrix-cli.exe NEW=target/release/enigmatrix-cli.exe
-          python crates/cli/bench.py ${{ matrix.args }}
+          python crates/cli/bench.py ${{ matrix.args }} 3.0.0=old/target/release/enigmatrix-cli.exe new=target/release/enigmatrix-cli.exe
   test:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release -p enigmatrix-core -p enigmatrix-cli
+      - run: cargo clippy -p enigmatrix-core -p enigmatrix-cli --all-targets -- -D warnings
