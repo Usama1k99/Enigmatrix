@@ -11,14 +11,15 @@ use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, L
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts;
 use sha1::Sha1;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::{Error, Result};
 
 pub const RSA_KEY_BITS: usize = 4096;
 
-/// What OAEP with SHA-1 takes away from the space for the message.
-const OAEP_OVERHEAD: usize = 2 * 20 + 2;
+/// What OAEP with SHA-1 or SHA-256 takes away from the space for the message.
+const OAEP_OVERHEAD: [usize; 2] = [2 * 20 + 2, 2 * 32 + 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
@@ -85,9 +86,19 @@ impl PublicKey {
             .ok_or(Error::BadRsaKey("This isn't a public RSA key in PEM format"))
     }
 
+    /// Wrap a password for format 1.
     pub fn wrap(&self, key: &[u8]) -> Result<Vec<u8>> {
-        let max = self.0.size().saturating_sub(OAEP_OVERHEAD);
+        let max = self.0.size().saturating_sub(OAEP_OVERHEAD[0]);
         self.0.encrypt(&mut UnwrapErr(SysRng), Oaep::<Sha1>::new(), key).map_err(|_| Error::KeyTooLongForRsa { max })
+    }
+
+    /// Wrap the random key of a file for format 2.
+    pub(crate) fn wrap_random(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        if self.0.size() < OAEP_OVERHEAD[1] + key.len() {
+            return Err(Error::BadRsaKey("This RSA key is too short"));
+        }
+        let wrapped = self.0.encrypt(&mut UnwrapErr(SysRng), Oaep::<Sha256>::new(), key);
+        wrapped.map_err(|_| Error::BadRsaKey("This RSA key doesn't work"))
     }
 }
 
@@ -101,7 +112,12 @@ impl PrivateKey {
             .ok_or(Error::BadRsaKey("This isn't an unencrypted private RSA key in PEM format"))
     }
 
+    /// The password in a file of format 1.
     pub fn unwrap(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.0.decrypt(Oaep::<Sha1>::new(), wrapped).map(Zeroizing::new).map_err(|_| Error::WrongPrivateKey)
+    }
+
+    pub(crate) fn unwrap_random(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.0.decrypt(Oaep::<Sha256>::new(), wrapped).map(Zeroizing::new).map_err(|_| Error::WrongPrivateKey)
     }
 }

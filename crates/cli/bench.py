@@ -151,7 +151,6 @@ def main():
                 cases[f"{name}, {a.jobs} processes x {share} threads"] = lambda p=path, e=env, f=d / name, s=share: processes(p, mode, f, count, a.jobs, s, e)
                 cases[f"{name}, {a.jobs} processes x {cores} threads"] = lambda p=path, e=env, f=d / name: processes(p, mode, f, count, a.jobs, cores, e)
                 if b"batch" in subprocess.run([path, "--help"], capture_output=True).stdout:
-                    cases = {k: v for k, v in cases.items() if "batch" in k}
                     cases[f"{name}, batch"] = lambda p=path, e=env, f=d / name: batch(p, mode, f, count, e)
         if not a.batch:
             for t in a.threads.split(","):

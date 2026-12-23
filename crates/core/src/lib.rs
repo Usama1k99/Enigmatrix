@@ -43,9 +43,12 @@ pub use queue::{Event, Id, Limits, Listener, Outcome, Queue, Task};
 pub use rsa::{KeyKind, KeyPair, PrivateKey, PublicKey, RSA_KEY_BITS, key_kind};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Files are processed in blocks of this many bytes (1 MiB).
+/// Files of format 1 are processed in blocks of this many bytes (1 MiB).
 pub const BLOCK_SIZE: usize = MATRIX_SIZE * MATRIX_SIZE;
 /// Shortest key the apps accept, in characters. The engine itself takes any key.
 pub const MIN_KEY_LEN: usize = 4;
+
+/// The same for new files of format 2, whose header says it.
+const V2_BLOCK: usize = 1 << 20;
 
 const MATRIX_SIZE: usize = 1024;

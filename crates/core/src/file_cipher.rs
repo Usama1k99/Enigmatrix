@@ -5,12 +5,14 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use getrandom::SysRng;
+use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
 use getrandom::rand_core::TryRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::block::Scratch;
-use crate::cipher::thread_count;
-use crate::header::{TAG, V2};
+use crate::cipher::{Unlock, thread_count};
+use crate::header::{Hardening, TAG, V2};
 use crate::{BLOCK_SIZE, Cipher, Direction, Error, Format, Header, Info, PublicKey, Result, Secret, Workspace};
 
 /// Memory that turning a password into a key takes, in KiB.
@@ -25,14 +27,14 @@ type Key = Zeroizing<[u8; 32]>;
 ///
 /// Blocks are independent, so any range can be processed on its own, in any order, on
 /// any thread. Block `i` is at [`FileCipher::offset`] in the encrypted file, and
-/// [`Format::stored_block`] bytes long there.
+/// [`FileCipher::stored_len`] bytes long there.
 pub struct FileCipher {
-    cipher: Cipher,
+    engine: Engine,
     direction: Direction,
     header: Header,
+    block_size: usize,
     blocks: u64,
     plain_size: u64,
-    tag_key: Option<Key>,
     /// Go on after a failed check.
     force: bool,
     /// Every check so far passed.
@@ -45,12 +47,12 @@ pub(crate) struct Keyring {
     salt: [u8; 16],
     /// Most passwords to harden at a time.
     most: usize,
-    state: Mutex<Hardening>,
+    state: Mutex<Hardened>,
     done: Condvar,
 }
 
 #[derive(Default)]
-struct Hardening {
+struct Hardened {
     known: Vec<(Id, Key)>,
     busy: Vec<Id>,
     /// Memory to use again. The system would take its time to get back what is freed.
@@ -58,13 +60,13 @@ struct Hardening {
     keep_spare: bool,
 }
 
-/// Tells a password and salt from others.
+/// Tells a password and how it's hardened from others.
 type Id = Zeroizing<[u8; 32]>;
 
 impl Keyring {
     pub(crate) fn new(most: usize) -> Result<Self> {
-        let state = Hardening { keep_spare: most > 0, ..Hardening::default() };
-        Ok(Keyring { salt: random()?, most: most.max(1), state: state.into(), done: Condvar::new() })
+        let state = Hardened { keep_spare: most > 0, ..Hardened::default() };
+        Ok(Keyring { salt: *random()?, most: most.max(1), state: state.into(), done: Condvar::new() })
     }
 
     /// For a single file.
@@ -72,7 +74,7 @@ impl Keyring {
         Self::new(0)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Hardening> {
+    fn lock(&self) -> MutexGuard<'_, Hardened> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -83,9 +85,16 @@ impl Keyring {
         state.spare.clear();
     }
 
-    fn harden(&self, password: &[u8], salt: &[u8; 16]) -> Key {
+    /// For new files.
+    fn hardening(&self) -> Hardening {
+        Hardening { salt: self.salt, memory_kib: HARDENING_KIB, passes: HARDENING_PASSES }
+    }
+
+    fn harden(&self, password: &[u8], how: &Hardening) -> Key {
         const REMEMBERED: usize = 16;
-        let id = Id::new(*blake3::Hasher::new().update(salt).update(password).finalize().as_bytes());
+        let mut id = blake3::Hasher::new();
+        id.update(&how.salt).update(&how.memory_kib.to_le_bytes()).update(&how.passes.to_le_bytes());
+        let id = Id::new(*id.update(password).finalize().as_bytes());
         let mut state = self.lock();
         loop {
             if let Some((_, key)) = state.known.iter().find(|(known, _)| *known == id) {
@@ -100,11 +109,12 @@ impl Keyring {
         let memory = state.spare.pop();
         drop(state);
 
-        let mut memory = memory.unwrap_or_else(|| vec![Block::new(); HARDENING_KIB as usize].into());
+        let mut memory = memory.unwrap_or_default();
+        memory.resize(how.memory_kib as usize, Block::new());
         let mut key = Key::default();
-        let params = Params::new(HARDENING_KIB, HARDENING_PASSES, 1, Some(32)).expect("valid parameters");
+        let params = Params::new(how.memory_kib, how.passes, 1, Some(32)).expect("sensible values");
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into_with_memory(password, salt, &mut *key, &mut memory[..])
+            .hash_password_into_with_memory(password, &how.salt, &mut *key, &mut memory[..])
             .expect("the lengths are valid");
 
         let mut state = self.lock();
@@ -122,31 +132,32 @@ impl Keyring {
     }
 }
 
-fn random() -> Result<[u8; 16]> {
-    let mut bytes = [0; 16];
-    SysRng.try_fill_bytes(&mut bytes).map_err(std::io::Error::other)?;
+fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
+    let mut bytes = Zeroizing::new([0; N]);
+    SysRng.try_fill_bytes(&mut *bytes).map_err(std::io::Error::other)?;
     Ok(bytes)
 }
 
 /// The keys of one file in format 2.
 struct FileKeys {
-    cipher: Key,
-    blocks: Key,
+    stream: Stream,
     header: Key,
     check: [u8; TAG],
 }
 
 impl FileKeys {
-    fn new(hardened: &Key, nonce: &[u8; 16]) -> Self {
+    fn new(master: &Key, nonce: &[u8; 16]) -> Self {
         let derive = |context| {
             let mut hasher = blake3::Hasher::new_derive_key(context);
-            let key = Key::new(*hasher.update(&**hardened).update(nonce).finalize().as_bytes());
+            let key = Key::new(*hasher.update(&**master).update(nonce).finalize().as_bytes());
             hasher.zeroize();
             key
         };
         FileKeys {
-            cipher: derive("Enigmatrix file format 2, cipher key"),
-            blocks: derive("Enigmatrix file format 2, block tags"),
+            stream: Stream {
+                key: derive("Enigmatrix file format 2, cipher key"),
+                tag_key: derive("Enigmatrix file format 2, block tags"),
+            },
             header: derive("Enigmatrix file format 2, header tag"),
             check: *derive("Enigmatrix file format 2, key check").first_chunk().unwrap(),
         }
@@ -162,9 +173,51 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b))) == 0
 }
 
+enum Engine {
+    /// Format 1: the matrix cipher.
+    Matrix(Box<Cipher>),
+    /// Format 2.
+    Stream(Stream),
+}
+
+/// ChaCha20, and keyed BLAKE3 over what it gives.
+struct Stream {
+    key: Key,
+    tag_key: Key,
+}
+
+impl Stream {
+    /// Transform a block and return the tag of its encrypted side.
+    fn apply(&self, direction: Direction, index: u64, data: &mut [u8]) -> [u8; TAG] {
+        /// Small enough to stay in the processor's cache between the two.
+        const STEP: usize = 64 << 10;
+        let mut nonce = [0; 12];
+        nonce[..8].copy_from_slice(&index.to_le_bytes());
+        let mut cipher = ChaCha20::new((&*self.key).into(), &nonce.into());
+        let mut hasher = blake3::Hasher::new_keyed(&self.tag_key);
+        for step in data.chunks_mut(STEP) {
+            if direction == Direction::Decrypt {
+                hasher.update(step);
+            }
+            cipher.apply_keystream(step);
+            if direction == Direction::Encrypt {
+                hasher.update(step);
+            }
+        }
+        let tag = *hasher.update(&index.to_le_bytes()).finalize().as_bytes().first_chunk().unwrap();
+        hasher.zeroize();
+        tag
+    }
+}
+
+/// What [`FileCipher::each_subkey`] prepares for a block.
+pub(crate) type Subkey<'a> = Option<(&'a [u8], &'a mut Scratch)>;
+
 impl FileCipher {
-    /// For a new file of `plain_size` bytes. With `rsa`, the key is stored in the file
-    /// for the holder of the private key.
+    /// For a new file of `plain_size` bytes.
+    ///
+    /// With `rsa`, only the private key opens the file. Format 2 then uses a random key
+    /// instead of `key`; format 1 stores `key` in the file.
     pub fn encrypt(plain_size: u64, key: &[u8], rsa: Option<&PublicKey>, format: Format) -> Result<Self> {
         Self::encrypt_with(plain_size, key, rsa, format, &Keyring::single()?, None)
     }
@@ -177,31 +230,41 @@ impl FileCipher {
         keyring: &Keyring,
         lanes: Option<usize>,
     ) -> Result<Self> {
-        let nonce = random()?;
-        Self::encrypt_as(plain_size, key, rsa.map(|r| r.wrap(key)).transpose()?, format, keyring, nonce, lanes)
-    }
-
-    fn encrypt_as(
-        plain_size: u64,
-        key: &[u8],
-        wrapped_key: Option<Vec<u8>>,
-        format: Format,
-        keyring: &Keyring,
-        nonce: [u8; 16],
-        lanes: Option<usize>,
-    ) -> Result<Self> {
-        let (header, cipher, tag_key) = match format {
-            Format::V1 => (Header::v1(plain_size, wrapped_key), cipher(key, lanes), None),
-            Format::V2 => {
-                let keys = FileKeys::new(&keyring.harden(key, &keyring.salt), &nonce);
-                let tag = |content: &[u8]| keys.header_tag(content);
-                let v2 = V2::new(plain_size, keyring.salt, nonce, wrapped_key.as_deref(), keys.check, tag);
-                let header = Header { wrapped_key, last_block: plain_size % BLOCK_SIZE as u64, v2: Some(v2) };
-                (header, cipher(&*keys.cipher, lanes), Some(keys.blocks))
+        if format == Format::V1 {
+            let header = Header::v1(plain_size, rsa.map(|rsa| rsa.wrap(key)).transpose()?);
+            let engine = matrix(key, lanes);
+            return Ok(Self::new(Direction::Encrypt, engine, header, plain_size, plain_size.div_ceil(BLOCK_SIZE as u64)));
+        }
+        let hardening = keyring.hardening();
+        let (master, wrapped) = match rsa {
+            None => (keyring.harden(key, &hardening), None),
+            Some(rsa) => {
+                let master = random()?;
+                let wrapped = rsa.wrap_random(&master)?;
+                (master, Some(wrapped))
             }
         };
-        let (direction, blocks) = (Direction::Encrypt, plain_size.div_ceil(BLOCK_SIZE as u64));
-        Ok(FileCipher { cipher, direction, header, blocks, plain_size, tag_key, force: false, trusted: true })
+        Ok(Self::encrypt_v2(plain_size, &master, *random()?, hardening, wrapped))
+    }
+
+    fn encrypt_v2(
+        plain_size: u64,
+        master: &Key,
+        nonce: [u8; 16],
+        hardening: Hardening,
+        wrapped_key: Option<Vec<u8>>,
+    ) -> Self {
+        let keys = FileKeys::new(master, &nonce);
+        let tag = |content: &[u8]| keys.header_tag(content);
+        let v2 = V2::new(plain_size, nonce, hardening, wrapped_key.as_deref(), keys.check, tag);
+        let blocks = plain_size.div_ceil(v2.block_size as u64);
+        let header = Header { wrapped_key, last_block: 0, v2: Some(v2) };
+        Self::new(Direction::Encrypt, Engine::Stream(keys.stream), header, plain_size, blocks)
+    }
+
+    fn new(direction: Direction, engine: Engine, header: Header, plain_size: u64, blocks: u64) -> Self {
+        let block_size = header.v2.as_ref().map_or(BLOCK_SIZE, |v2| v2.block_size);
+        FileCipher { engine, direction, header, block_size, blocks, plain_size, force: false, trusted: true }
     }
 
     /// For an existing file. Fails if the key is wrong and the file can tell.
@@ -218,28 +281,39 @@ impl FileCipher {
         keyring: &Keyring,
         lanes: Option<usize>,
     ) -> Result<Self> {
-        let key = secret.key(&info.header)?;
+        let unlock = secret.matching(&info.header)?;
         let mut trusted = info.intact();
-        let (cipher, tag_key) = match &info.header.v2 {
-            None => (cipher(&key, lanes), None),
+        let engine = match &info.header.v2 {
+            None => match unlock {
+                Unlock::Password(key) => matrix(key, lanes),
+                Unlock::Unwrap(rsa, wrapped) => matrix(&rsa.unwrap(wrapped)?, lanes),
+            },
             Some(v2) => {
-                let keys = FileKeys::new(&keyring.harden(&key, &v2.salt), &v2.nonce);
+                let by_password = matches!(unlock, Unlock::Password(_));
+                let master = match unlock {
+                    Unlock::Password(key) => keyring.harden(key, &v2.hardening),
+                    Unlock::Unwrap(rsa, wrapped) => {
+                        let key = rsa.unwrap_random(wrapped)?;
+                        Key::new(key.as_slice().try_into().map_err(|_| Error::Damaged { block: None })?)
+                    }
+                };
+                let keys = FileKeys::new(&master, &v2.nonce);
                 let (tag, content) = v2.tag();
                 let right_key = same(&keys.check, v2.key_check());
                 trusted &= right_key && same(&keys.header_tag(content), tag);
-                // With a private key that fits, the password in the file is right. And in
-                // a damaged header, it may be the check that is wrong.
-                if !right_key && info.header.wrapped_key.is_none() && v2.intact() {
+                // A private key that fits gives the right key. And in a damaged header, it
+                // may be the check that is wrong.
+                if !right_key && by_password && v2.intact() {
                     return Err(Error::WrongPassword); // no use forcing it
                 }
                 if !trusted && !force {
                     return Err(Error::Damaged { block: None });
                 }
-                (cipher(&*keys.cipher, lanes), Some(keys.blocks))
+                Engine::Stream(keys.stream)
             }
         };
-        let Info { header, blocks, plain_size, .. } = info.clone();
-        Ok(FileCipher { cipher, direction: Direction::Decrypt, header, blocks, plain_size, tag_key, force, trusted })
+        let new = Self::new(Direction::Decrypt, engine, info.header.clone(), info.plain_size, info.blocks);
+        Ok(FileCipher { force, trusted, ..new })
     }
 
     pub fn header(&self) -> &Header {
@@ -258,14 +332,32 @@ impl FileCipher {
         self.plain_size
     }
 
-    /// Bytes each block takes in the encrypted file.
-    pub fn stored_block(&self) -> usize {
-        self.header.format().stored_block()
+    /// Bytes of plaintext in every block but the last, which may have fewer.
+    pub fn block_size(&self) -> usize {
+        self.block_size
     }
 
-    /// Where a block starts in the encrypted file.
+    /// Bytes of plaintext in this block.
+    pub fn plain_len(&self, block: u64) -> usize {
+        (self.plain_size - block * self.block_size as u64).min(self.block_size as u64) as usize
+    }
+
+    /// Bytes this block takes in the encrypted file.
+    pub fn stored_len(&self, block: u64) -> usize {
+        match self.engine {
+            Engine::Matrix(_) => self.block_size,
+            Engine::Stream(_) => self.plain_len(block) + TAG,
+        }
+    }
+
+    /// Where this block starts in the encrypted file. For [`FileCipher::blocks`], where
+    /// the file ends.
     pub fn offset(&self, block: u64) -> u64 {
-        self.header.len() as u64 + block * self.stored_block() as u64
+        let header = self.header.len() as u64;
+        match self.engine {
+            Engine::Matrix(_) => header + block * self.block_size as u64,
+            Engine::Stream(_) => header + (block * self.block_size as u64).min(self.plain_size) + block * TAG as u64,
+        }
     }
 
     /// The header and the size of the file passed every check. False for format 1.
@@ -275,89 +367,91 @@ impl FileCipher {
 
     /// Blocks worth handing to [`FileCipher::process`] in one call.
     pub fn batch(&self) -> usize {
-        self.cipher.batch()
+        match &self.engine {
+            Engine::Matrix(cipher) => cipher.batch(),
+            Engine::Stream(_) => 1,
+        }
     }
 
-    /// Buffers for processing up to `blocks` blocks per call without slowing down.
-    pub fn workspace(&self, blocks: usize) -> Workspace {
-        self.cipher.workspace(blocks)
-    }
-
-    /// Encrypt or decrypt whole blocks in place, each [`FileCipher::stored_block`] bytes
-    /// apart. `first` is the index of `data`'s first block. In format 2, a tag follows
-    /// each encrypted block; when decrypting, it is checked before the block is touched.
+    /// Encrypt or decrypt whole blocks in place, as they follow each other in the
+    /// encrypted file. `first` is the index of `data`'s first block. In format 2, room
+    /// for a tag follows each block. When decrypting, it is checked, and `data` is of no
+    /// use after an error.
     ///
     /// # Panics
-    /// If `data` isn't a multiple of [`FileCipher::stored_block`].
-    pub fn process(&self, first: u64, data: &mut [u8], work: &mut Workspace) -> Result<()> {
-        assert!(data.len().is_multiple_of(self.stored_block()), "data must be whole blocks");
-        let count = data.len() / self.stored_block();
-        let mut blocks = data.chunks_exact_mut(self.stored_block()).zip(first..);
-        self.each_subkey(first, count, work, |key, scratch| {
-            let (block, index) = blocks.next().unwrap();
-            self.block(index, block, key, scratch).map(drop)
+    /// If `data` doesn't end where a block does.
+    pub fn process(&self, first: u64, mut data: &mut [u8], work: &mut Workspace) -> Result<()> {
+        let mut ends = (first..=self.blocks).map(|i| self.offset(i) - self.offset(first));
+        let count = ends.position(|end| end == data.len() as u64).expect("data must be whole blocks");
+        let mut blocks = first..;
+        self.each_subkey(first, count, work, |subkey| {
+            let index = blocks.next().unwrap();
+            let (block, rest) = std::mem::take(&mut data).split_at_mut(self.stored_len(index));
+            data = rest;
+            self.block(index, block, subkey).map(drop)
         })
     }
 
     /// Like [`FileCipher::process`] for the whole file, on up to `threads` threads (0 uses
     /// every core).
     pub fn process_parallel(&self, data: &mut [u8], threads: usize) -> Result<()> {
-        let batch = self.batch() * self.stored_block();
-        let batches = data.len().div_ceil(batch);
-        let threads = thread_count(threads).min(batches).max(1);
-        let share = batches.div_ceil(threads).max(1) * batch;
+        let batch = self.batch() as u64;
+        let batches = self.blocks.div_ceil(batch);
+        let threads = (thread_count(threads) as u64).min(batches);
+        if threads <= 1 {
+            return self.process(0, data, &mut Workspace::default());
+        }
+        let share = batches.div_ceil(threads) * batch;
         std::thread::scope(|s| {
-            let work = |(i, part): (usize, &mut [u8])| {
-                let first = (i * share / self.stored_block()) as u64;
-                self.process(first, part, &mut self.workspace(part.len() / self.stored_block()))
-            };
-            if threads == 1 {
-                return data.chunks_mut(share).enumerate().try_for_each(work);
-            }
-            let parts: Vec<_> = data.chunks_mut(share).enumerate().map(|part| s.spawn(move || work(part))).collect();
+            let len = (self.offset(share) - self.offset(0)) as usize;
+            let parts: Vec<_> = (data.chunks_mut(len).enumerate())
+                .map(|(i, part)| s.spawn(move || self.process(i as u64 * share, part, &mut Workspace::default())))
+                .collect();
             parts.into_iter().try_for_each(|part| part.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
         })
     }
 
+    /// Call `use_key` for each block in `first..first + count`, in order, with the subkey
+    /// that [`FileCipher::block`] needs.
     pub(crate) fn each_subkey(
         &self,
         first: u64,
         count: usize,
         work: &mut Workspace,
-        use_key: impl FnMut(&[u8], &mut Scratch) -> Result<()>,
+        mut use_key: impl FnMut(Subkey<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.cipher.each_subkey(first, count, work, use_key)
+        match &self.engine {
+            Engine::Matrix(cipher) => {
+                cipher.each_subkey(first, count, work, |key, scratch| use_key(Some((key, scratch))))
+            }
+            Engine::Stream(_) => (0..count).try_for_each(|_| use_key(None)),
+        }
     }
 
     /// One stored block. False if it was damaged but had to be decrypted anyway.
-    pub(crate) fn block(&self, index: u64, stored: &mut [u8], key: &[u8], scratch: &mut Scratch) -> Result<bool> {
-        let (data, tag) = stored.split_at_mut(BLOCK_SIZE);
-        let transform = self.cipher.transform(self.direction);
-        let Some(tag_key) = &self.tag_key else {
-            transform.apply(data, key, scratch);
-            return Ok(true);
+    pub(crate) fn block(&self, index: u64, stored: &mut [u8], subkey: Subkey<'_>) -> Result<bool> {
+        let stream = match &self.engine {
+            Engine::Matrix(cipher) => {
+                let (key, scratch) = subkey.expect("format 1 has subkeys");
+                cipher.transform(self.direction).apply(stored, key, scratch);
+                return Ok(true);
+            }
+            Engine::Stream(stream) => stream,
         };
-        let tag_of = |data: &[u8]| {
-            let mut hasher = blake3::Hasher::new_keyed(tag_key);
-            *hasher.update(&index.to_le_bytes()).update(data).finalize().as_bytes()
-        };
+        let (data, tag) = stored.split_last_chunk_mut::<TAG>().expect("room for the tag");
+        let made = stream.apply(self.direction, index, data);
         if self.direction == Direction::Encrypt {
-            transform.apply(data, key, scratch);
-            tag[..TAG].copy_from_slice(&tag_of(data)[..TAG]);
+            *tag = made;
             return Ok(true);
         }
-        let intact = same(&tag_of(data)[..TAG], &tag[..TAG]);
-        if !intact && !self.force {
-            return Err(Error::Damaged { block: Some(index + 1) });
-        }
-        transform.apply(data, key, scratch);
-        Ok(intact)
+        let intact = same(&made, tag);
+        if intact || self.force { Ok(intact) } else { Err(Error::Damaged { block: Some(index + 1) }) }
     }
 
     /// Whether [`FileCipher::check_last_block`] can tell anything about this file.
     pub fn last_block_tells(&self) -> bool {
-        let padding = self.header.last_block as usize..BLOCK_SIZE;
-        self.tag_key.is_none() && self.blocks > 0 && padding.start > 0 && padding.len() >= MIN_PADDING
+        let used = self.header.last_block;
+        self.header.v2.is_none() && self.blocks > 0 && used > 0 && BLOCK_SIZE - used >= MIN_PADDING
     }
 
     /// Find a wrong key in a file of format 1, which has no real checks, from its last
@@ -367,8 +461,8 @@ impl FileCipher {
         if !self.last_block_tells() {
             return Ok(());
         }
-        self.process(self.blocks - 1, block, &mut self.workspace(1))?;
-        if block[self.header.last_block as usize..].iter().all(|b| *b == 0) {
+        self.process(self.blocks - 1, block, &mut Workspace::default())?;
+        if block[self.header.last_block..].iter().all(|b| *b == 0) {
             return Ok(());
         }
         Err(match self.header.wrapped_key {
@@ -378,19 +472,18 @@ impl FileCipher {
         })
     }
 
-    /// Lay plaintext out as the encrypted file, header first and blocks padded, but not
-    /// encrypted yet. The blocks start at `offset(0)`.
+    /// Lay plaintext out as the encrypted file, header first and with room for padding or
+    /// tags, but not encrypted yet. The blocks start at `offset(0)`.
     pub fn frame(&self, mut data: Vec<u8>) -> Vec<u8> {
-        let (size, stored) = (data.len(), self.stored_block());
+        let size = data.len();
         assert!(size as u64 == self.plain_size, "the size this was made for");
         let total = self.offset(self.blocks) as usize;
         data.reserve_exact(total - size);
         data.resize(total, 0);
-        for i in (0..self.blocks as usize).rev() {
-            let from = i * BLOCK_SIZE..size.min((i + 1) * BLOCK_SIZE);
-            let (to, len) = (self.offset(i as u64) as usize, from.len());
-            data.copy_within(from, to);
-            data[to + len..to + stored].fill(0);
+        for i in (0..self.blocks).rev() {
+            let (from, to, len) = (i as usize * self.block_size, self.offset(i) as usize, self.plain_len(i));
+            data.copy_within(from..from + len, to);
+            data[to + len..to + self.stored_len(i)].fill(0);
         }
         data[..self.header.len()].copy_from_slice(&self.header.to_bytes());
         data
@@ -398,16 +491,17 @@ impl FileCipher {
 
     /// Reduce an encrypted file whose blocks have been decrypted to its plaintext.
     pub fn unframe(&self, data: &mut Vec<u8>) {
-        for i in 0..self.blocks as usize {
-            let from = self.offset(i as u64) as usize;
-            data.copy_within(from..from + BLOCK_SIZE, i * BLOCK_SIZE);
+        for i in 0..self.blocks {
+            let from = self.offset(i) as usize;
+            data.copy_within(from..from + self.plain_len(i), i as usize * self.block_size);
         }
+        data[self.plain_size as usize..].zeroize();
         data.truncate(self.plain_size as usize);
     }
 }
 
-fn cipher(key: &[u8], lanes: Option<usize>) -> Cipher {
-    lanes.map_or_else(|| Cipher::new(key), |lanes| Cipher::with_lanes(key, lanes))
+fn matrix(key: &[u8], lanes: Option<usize>) -> Engine {
+    Engine::Matrix(Box::new(lanes.map_or_else(|| Cipher::new(key), |lanes| Cipher::with_lanes(key, lanes))))
 }
 
 #[cfg(test)]
