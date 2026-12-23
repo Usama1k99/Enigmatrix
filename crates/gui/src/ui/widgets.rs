@@ -118,6 +118,20 @@ pub fn elided(painter: &Painter, text: &str, font: FontId, color: Color32, width
     painter.layout_no_wrap(cut(low), font, color)
 }
 
+/// Like `elided`, but over up to two rows. Names often have no spaces to break at.
+pub fn two_rows(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let whole = elided(painter, text, font.clone(), color, width * 1.9);
+    let mut job = egui::text::LayoutJob::simple(whole.job.text.clone(), font, color, width);
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
 impl Ux {
     /// 0 to 1 as `on` turns true, over `ms`.
     pub fn anim(&self, ctx: &Context, id: Id, on: bool, ms: f32) -> f32 {
@@ -205,15 +219,16 @@ impl Ux {
     }
 
     /// An RSA key: pressed in with its lamp lit while chosen.
-    pub fn chip(&self, ui: &mut Ui, name: &str, tag: &str, chosen: bool, dimmed: Option<&str>) -> Response {
+    /// `hint` shows on hover.
+    pub fn chip(&self, ui: &mut Ui, name: &str, tag: &str, chosen: bool, dimmed: bool, hint: &str) -> Response {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, chosen, name));
-        let response = response.on_hover_text(dimmed.unwrap_or(name)).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let body = rect.shrink2(vec2(8.0, 5.0));
+        let response = response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let body = rect.shrink2(vec2(4.0, 5.0));
         let ctx = ui.ctx().clone();
         let id = response.id;
         let reveal = self.reveal(&ctx, body);
-        let dim = self.anim(&ctx, id.with("dim"), dimmed.is_some(), 160.0);
+        let dim = self.anim(&ctx, id.with("dim"), dimmed, 160.0);
         let hover = self.anim(&ctx, id.with("hover"), response.hovered(), 150.0);
         let held = chosen || response.is_pointer_button_down_on();
         let depth = self.anim(&ctx, id.with("held"), held, 140.0);
@@ -231,8 +246,11 @@ impl Ux {
         painter.text(at(28.0), Align2::LEFT_CENTER, tag, theme::mono(11.0), tag_color);
         let color = if chosen { ETCHED } else { mix(PATINA, ETCHED, 0.4 + 0.6 * hover) };
         let font = if chosen { theme::bold(13.0) } else { theme::text(13.0) };
-        let galley = elided(&painter, name, font, color, body.width() - 72.0);
+        let galley = elided(&painter, name, font, color, body.width() - if chosen { 96.0 } else { 72.0 });
         painter.galley(at(58.0) - vec2(0.0, galley.size().y / 2.0), galley, color);
+        if chosen {
+            icons::paint(&painter, Icon::Close, at(body.width() - 18.0), 14.0, mix(PATINA, ETCHED, hover));
+        }
         let focus = self.anim(&ctx, id.with("focus"), response.has_focus(), 120.0);
         focus_ring(&painter, body, 16.0, alpha(LAMP, 0.95 * focus));
         response
@@ -403,7 +421,7 @@ pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response 
 pub fn trouble(ui: &mut Ui, text: Option<&str>) {
     if let Some(text) = text {
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.add(egui::Label::new(egui::RichText::new(text).font(theme::text(12.0)).color(FAULT)).wrap())
             });

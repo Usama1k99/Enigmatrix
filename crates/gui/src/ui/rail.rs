@@ -1,5 +1,6 @@
 //! The side panel: file, key, RSA key, run, from top to bottom.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Id, Layout, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2};
@@ -7,7 +8,7 @@ use enigmatrix_core::{KeyKind, MIN_KEY_LEN, encrypted_size};
 
 use super::icons::{self, Icon};
 use super::theme::{self, ETCHED, FAULT, LAMP, PATINA, VERIFIED, WELL, alpha, mix};
-use super::widgets::{Button, FieldStyle, Kind, Ux, elided, label, lit_rim, trouble};
+use super::widgets::{Button, FieldStyle, Kind, Ux, elided, label, lit_rim, trouble, two_rows};
 use super::{Ask, Dialogs};
 use crate::app::{App, Chosen, MeterState, ToastKind};
 use crate::paths::file_name;
@@ -17,6 +18,9 @@ use crate::settings::UiMode;
 
 pub const WIDTH: f32 = 348.0;
 pub const FOLDED: f32 = 64.0;
+/// How far down the file card the name sits.
+const NAME_ALONE: f32 = 28.0;
+const NAME_WITH_STATUS: f32 = 18.0;
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -79,19 +83,33 @@ impl Rail {
         if let Some(terminal) = ux.rocker(ui, sides, app.ui_mode == UiMode::Terminal) {
             app.ui_mode = if terminal { UiMode::Terminal } else { UiMode::Gui };
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         section(ui, "File", "");
         file_well(ui, app, ux, dialogs);
-        output_row(ui, app, ux, dialogs);
+        if app.output.is_some() {
+            ui.add_space(6.0);
+            section(ui, "Save as", "");
+            output_card(ui, app, ux, dialogs);
+        }
         trouble(ui, app.panel.problem(Field::File));
-        ui.add_space(4.0);
+        ui.add_space(8.0);
 
-        section(ui, "Key", "");
+        key_heading(ui, app);
         self.key(ui, app, ux);
-        ui.add_space(4.0);
+        ui.add_space(8.0);
 
-        section(ui, "RSA key", "optional");
+        ui.horizontal(|ui| {
+            ui.set_height(32.0);
+            let required = app.input.as_ref().is_some_and(|i| i.encrypted == Some(true));
+            section(ui, "RSA key", if required { "needed" } else { "optional" });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let choose = Button::new(Kind::Ghost, "Choose key…").with_icon(Icon::File).height(24.0);
+                if ux.button(ui, choose.hint("Use a key file from any folder")).clicked() {
+                    dialogs.open(Ask::RsaKey, app);
+                }
+            });
+        });
         self.rsa(ui, app, ux, dialogs);
     }
 
@@ -120,24 +138,18 @@ impl Rail {
             }
             _ => {}
         }
-        let rsa_only = app.input.as_ref().is_some_and(|i| i.encrypted == Some(true));
-        let (hint, color) = match app.panel.key.chars().count() {
-            0 if rsa_only => ("Not needed: the private RSA key unlocks this file".to_owned(), PATINA),
-            0 => (format!("At least {MIN_KEY_LEN} characters"), PATINA),
-            n if n < MIN_KEY_LEN => {
-                (format!("{n} character{} · at least {MIN_KEY_LEN}", if n == 1 { "" } else { "s" }), LAMP)
-            }
-            n => (format!("{n} characters"), PATINA),
-        };
-        indented(ui, 8.0, |ui| label(ui, &hint, theme::text(12.0), color));
         trouble(ui, app.panel.problem(Field::Key));
     }
 
     fn rsa(&mut self, ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
-        if app.keys.is_empty() {
+        if app.keys.is_empty() && app.rsa_note().is_none() {
             let folder_ok = app.settings.rsa_folder().is_some_and(|f| f.is_dir());
-            let text = if folder_ok { "No keys in this folder yet." } else { "Choose a folder to keep RSA keys in." };
-            indented(ui, 8.0, |ui| label(ui, text, theme::text(12.0), PATINA));
+            let text = if folder_ok {
+                "No keys in your folder yet. Choose one from anywhere."
+            } else {
+                "Choose a key file, or a folder to list its keys."
+            };
+            indented(ui, 4.0, |ui| label(ui, text, theme::text(12.0), PATINA));
         }
         let mut picked = None;
         let shown = app.keys.len().min(4) as f32 * 42.0;
@@ -150,13 +162,22 @@ impl Rail {
                     KeyKind::Public => "Encrypting needs a public key",
                     KeyKind::Private => "Decrypting needs a private key",
                 });
-                if ux.chip(ui, &key.file, key.tag(), chosen, dimmed).clicked() {
+                let hint = match dimmed {
+                    Some(why) => why.to_owned(),
+                    None if chosen => format!("{}\nClick to unselect", key.file),
+                    None => key.file.clone(),
+                };
+                let name = file_name(Path::new(&key.file));
+                if ux.chip(ui, &name, key.tag(), chosen, dimmed.is_some(), &hint).clicked() {
                     picked = Some((!chosen).then(|| key.file.clone()));
                 }
             }
         });
         if let Some(file) = picked {
             app.panel_select_rsa(file);
+        }
+        if let Some(note) = app.rsa_note() {
+            indented(ui, 4.0, |ui| label(ui, note, theme::text(12.0), LAMP));
         }
 
         let open = app.panel.pair_name.is_some();
@@ -187,6 +208,7 @@ impl Rail {
         self.pair_focused &= open;
 
         ui.horizontal(|ui| {
+            ui.add_space(-6.0);
             let idle = app.job.is_none();
             let new = Button::new(Kind::Ghost, "New pair").with_icon(Icon::Add).enabled(idle);
             if ux.button(ui, new).clicked() {
@@ -196,7 +218,9 @@ impl Rail {
                     dialogs.open(Ask::RsaFolder { then_new_pair: true }, app);
                 }
             }
-            if ux.button(ui, Button::new(Kind::Ghost, "Folder…").with_icon(Icon::Folder)).clicked() {
+            let folder = app.settings.rsa_folder().map(|f| format!("Listing keys from {}", f.display()));
+            let hint = folder.as_deref().unwrap_or("Choose a folder to list its keys here");
+            if ux.button(ui, Button::new(Kind::Ghost, "Folder…").with_icon(Icon::Folder).hint(hint)).clicked() {
                 dialogs.open(Ask::RsaFolder { then_new_pair: false }, app);
             }
         });
@@ -236,8 +260,10 @@ impl Rail {
             }
             return;
         }
-        let reset =
-            Button::new(Kind::Ghost, "Reset").enabled(app.job.is_none()).hint("Clear the file, key and RSA selection");
+        let reset = Button::new(Kind::Ghost, "Reset all")
+            .enabled(app.job.is_none() && !app.panel_is_empty())
+            .hint("Clear the file, key and RSA selection")
+            .width(ui.available_width());
         if ux.button(ui, reset).clicked() {
             // Forget the typed key too, not just what the field shows.
             egui::text_edit::TextEditState::default().store(ui.ctx(), key_id());
@@ -249,9 +275,12 @@ impl Rail {
         let ready = app.job.is_none() && app.input.is_some();
         let likely = app.input.as_ref().map_or(Op::Encrypt, Chosen::likely_op);
         let hint = if app.input.is_none() { "Choose a file first" } else { "" };
-        let width = ui.available_width() / 2.0;
+        // Their shadows spill past the edges, so the keys line up with the cards above.
+        let spill = 10.0;
+        let width = ui.available_width() / 2.0 + spill;
         self.wants = None;
         ui.horizontal(|ui| {
+            ui.add_space(-spill);
             for (op, wants) in [(Op::Encrypt, KeyKind::Public), (Op::Decrypt, KeyKind::Private)] {
                 let button = Button::new(Kind::Keycap, op.verb()).width(width).enabled(ready).hint(hint);
                 let response = ux.button(ui, button.lit(op == likely));
@@ -272,7 +301,7 @@ impl Rail {
             let id = ui.scope_id().with("height");
             let height: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(200.0);
             let top = ui.cursor().min;
-            let body = Rect::from_min_size(top, vec2(ui.available_width(), height)).shrink(12.0);
+            let body = Rect::from_min_size(top, vec2(ui.available_width(), height)).shrink2(vec2(2.0, 12.0));
             ux.reliefs.raised(ui.painter(), body, 16.0, 2, t);
             let inner = Rect::from_min_max(body.min + vec2(18.0, 16.0), pos2(body.right() - 18.0, f32::INFINITY));
             let mut inside = ui.new_child(UiBuilder::new().max_rect(inner));
@@ -280,14 +309,16 @@ impl Rail {
                 let ui = &mut inside;
                 label(ui, &format!("{} this file?", plan.op.verb()), theme::bold(16.0), ETCHED);
                 ui.add_space(4.0);
-                let mut rows = vec![("File", file_name(&plan.input)), ("Output", file_name(&plan.output))];
+                let mut rows = vec![("File", file_name(&plan.input)), ("Save as", file_name(&plan.output))];
+                rows.extend(plan.output.parent().map(|folder| ("In", folder.display().to_string())));
                 rows.extend(plan.rows().into_iter().filter(|(k, _)| matches!(*k, "Size" | "RSA key" | "Time")));
                 for (name, value) in rows {
-                    let (row, response) = ui.allocate_exact_size(vec2(inner.width(), 17.0), Sense::hover());
+                    let (row, response) = ui.allocate_exact_size(vec2(inner.width(), 20.0), Sense::hover());
                     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{name}: {value}")));
                     let painter = ui.painter();
+                    let font = if name == "Save as" { theme::bold(14.0) } else { theme::text(13.0) };
                     painter.text(row.left_center(), egui::Align2::LEFT_CENTER, name, theme::text(12.0), PATINA);
-                    let galley = elided(painter, &value, theme::text(13.0), ETCHED, row.width() - 64.0);
+                    let galley = elided(painter, &value, font, ETCHED, row.width() - 64.0);
                     let elided = galley.job.text != value;
                     painter.galley(row.left_center() + vec2(62.0, -galley.size().y / 2.0), galley, ETCHED);
                     if elided {
@@ -345,25 +376,55 @@ fn indented<R>(ui: &mut Ui, by: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+fn key_heading(ui: &mut Ui, app: &App) {
+    let rsa_only = app.input.as_ref().is_some_and(|i| i.encrypted == Some(true));
+    let (hint, color) = match app.panel.key.chars().count() {
+        0 if rsa_only => ("not needed, the RSA key opens this file".to_owned(), PATINA),
+        0 => (format!("at least {MIN_KEY_LEN} characters"), PATINA),
+        n if n < MIN_KEY_LEN => {
+            (format!("{n} character{} · at least {MIN_KEY_LEN}", if n == 1 { "" } else { "s" }), LAMP)
+        }
+        n => (format!("{n} characters"), PATINA),
+    };
+    section_noted(ui, "Key", &hint, color);
+}
+
 fn section(ui: &mut Ui, title: &str, note: &str) {
+    section_noted(ui, title, note, PATINA);
+}
+
+fn section_noted(ui: &mut Ui, title: &str, note: &str, color: egui::Color32) {
     ui.horizontal(|ui| {
         ui.add_space(4.0);
         label(ui, title, theme::bold(13.0), ETCHED);
         ui.add_space(8.0);
-        label(ui, note, theme::text(12.0), PATINA);
+        label(ui, note, theme::text(12.0), color);
     });
 }
 
 fn file_well(ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::click());
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Choose a file, or drop one anywhere on the window");
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(match &app.input {
+        Some(chosen) => format!("{}\nClick to choose another file", chosen.path.display()),
+        None => "Choose a file, or drop one anywhere on the window".to_owned(),
+    });
     let name = app.input.as_ref().map_or("No file chosen".into(), |i| file_name(&i.path));
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("File: {name}")));
     if response.clicked() {
         dialogs.open(Ask::Input, app);
     }
+    draw_file(ui, rect, &response, app, ux);
+    if let Some(chosen) = &app.input {
+        let name_at = if chosen.encrypted.is_some() { NAME_WITH_STATUS } else { NAME_ALONE };
+        let place = Rect::from_min_size(rect.right_top() + vec2(-42.0, name_at + 2.0 - 16.0), vec2(32.0, 32.0));
+        let mut spot = ui.new_child(UiBuilder::new().id_salt("remove file").max_rect(place));
+        if ux.button(&mut spot, Button::icon(Kind::IconFlat, Icon::Close, "Remove this file")).clicked() {
+            app.clear_input();
+        }
+    }
+}
+
+fn draw_file(ui: &Ui, rect: Rect, response: &egui::Response, app: &App, ux: &Ux) {
     let ctx = ui.ctx();
     let painter = ui.painter();
     let body = rect.shrink(2.0);
@@ -382,12 +443,14 @@ fn file_well(ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
     let left = body.left() + 68.0;
     let width = body.right() - 18.0 - left;
     let line = |y: f32, text: &str, font, color| {
+        // The first line shares its row with the button that removes the file.
+        let width = if y < 40.0 && app.input.is_some() { width - 26.0 } else { width };
         let galley = elided(painter, text, font, color, width);
         painter.galley(pos2(left, body.top() + y - galley.size().y / 2.0), galley, color);
     };
     let Some(chosen) = &app.input else {
-        line(35.0, "Drop a file here", theme::bold(15.0), mix(PATINA, ETCHED, 0.4 + 0.6 * hover));
-        return line(59.0, "or click to choose one", theme::text(13.0), PATINA);
+        line(28.0, "Drop a file here", theme::bold(15.0), mix(PATINA, ETCHED, 0.4 + 0.6 * hover));
+        return line(51.0, "or click to choose one", theme::text(13.0), PATINA);
     };
     let size = readable_size(chosen.size);
     let (meta, status) = match chosen.encrypted {
@@ -395,28 +458,57 @@ fn file_well(ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
         Some(false) => (size, "Encrypted file"),
         None => (format!("{size}  →  ~{}", readable_size(encrypted_size(chosen.size))), ""),
     };
-    let shift = if status.is_empty() { 10.0 } else { 0.0 };
-    line(26.0 + shift, &file_name(&chosen.path), theme::bold(15.0), ETCHED);
-    line(48.0 + shift, &meta, theme::mono(12.0), PATINA);
-    line(68.0, status, theme::bold(12.0), LAMP);
+    let top = if status.is_empty() { NAME_ALONE } else { NAME_WITH_STATUS };
+    line(top, &file_name(&chosen.path), theme::bold(15.0), ETCHED);
+    line(top + 21.0, &meta, theme::mono(12.0), PATINA);
+    line(top + 41.0, status, theme::bold(12.0), LAMP);
 }
 
-fn output_row(ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
+/// Where the result will be saved, as large as the file it comes from.
+fn output_card(ui: &mut Ui, app: &mut App, ux: &Ux, dialogs: &mut Dialogs) {
     let Some(output) = &app.output else { return };
+    let custom = app.output_is_custom();
     let (name, full) = (file_name(output), output.display().to_string());
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Save to {name}")));
-    response.on_hover_text(full);
+    let folder = output.parent().map(|f| f.display().to_string()).unwrap_or_default();
+    let width = ui.available_width();
+    let text_width = width - 32.0 - if custom { 74.0 } else { 42.0 };
+    let name_rows = two_rows(ui.painter(), &name, theme::bold(14.0), ETCHED, text_width);
+    let (note, color) = if output.exists() {
+        ("Replaces the file that's already there".to_owned(), LAMP)
+    } else {
+        (format!("in {folder}"), PATINA)
+    };
+    let note = elided(ui.painter(), &note, theme::text(12.0), color, text_width);
+    let text_height = name_rows.size().y + 4.0 + note.size().y;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, text_height + 28.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Save as {name}")));
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{full}\nClick to change the name or folder"));
+    let body = rect.shrink(2.0);
+    let hover = ux.anim(ui.ctx(), response.id.with("hover"), response.hovered(), 150.0);
+    let focus = ux.anim(ui.ctx(), response.id.with("focus"), response.has_focus(), 120.0);
     let painter = ui.painter();
-    let label = painter.layout_no_wrap("Save to".into(), theme::text(12.0), PATINA);
-    let name = elided(painter, &name, theme::text(12.0), ETCHED, row.width() - label.size().x - 52.0);
-    let middle = |galley: &egui::Galley| row.center().y - galley.size().y / 2.0;
-    let after = row.left() + 14.0 + label.size().x;
-    painter.galley(pos2(row.left() + 8.0, middle(&label)), label, PATINA);
-    painter.galley(pos2(after, middle(&name)), name, ETCHED);
-    let spot = Rect::from_min_max(pos2(row.right() - 36.0, row.top()), row.max);
-    let mut spot = ui.new_child(UiBuilder::new().id_salt("save to").max_rect(spot));
-    if ux.button(&mut spot, Button::icon(Kind::IconFlat, Icon::Edit, "Choose where to save")).clicked() {
+    ux.well(painter, body, 14.0, 1, mix(WELL, theme::BENCH, 0.5 * hover));
+    super::relief::focus_ring(painter, body, 14.0, alpha(LAMP, 0.95 * focus));
+    let at = pos2(body.left() + 14.0, body.center().y - text_height / 2.0);
+    let below = at + vec2(0.0, name_rows.size().y + 4.0);
+    painter.galley(at, name_rows, ETCHED);
+    painter.galley(below, note, color);
+
+    let mut change = response.clicked();
+    let mut right = body.right() - 6.0;
+    let mut button = |ui: &mut Ui, id: &str, icon, hint: &str| {
+        let place = Rect::from_min_size(pos2(right - 32.0, body.center().y - 16.0), vec2(32.0, 32.0));
+        right -= 32.0;
+        let mut spot = ui.new_child(UiBuilder::new().id_salt(id).max_rect(place));
+        ux.button(&mut spot, Button::icon(Kind::IconFlat, icon, hint)).clicked()
+    };
+    change |= button(ui, "change output", Icon::Edit, "Choose where to save");
+    if custom && button(ui, "suggest output", Icon::Refresh, "Go back to the suggested name") {
+        app.suggest_output_again();
+    }
+    if change {
         dialogs.open(Ask::Output, app);
     }
 }

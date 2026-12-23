@@ -167,6 +167,7 @@ fn check_key(key: &str) -> Result<(), Problem> {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct RsaKey {
+    /// Its name in the RSA folder, or the whole path of a key from elsewhere.
     pub file: String,
     pub kind: Option<KeyKind>,
 }
@@ -188,7 +189,7 @@ fn kind_name(kind: Option<KeyKind>) -> Option<&'static str> {
     kind.map(|k| if k == KeyKind::Public { "public" } else { "private" })
 }
 
-fn detect(path: &Path) -> Option<KeyKind> {
+pub fn detect(path: &Path) -> Option<KeyKind> {
     std::fs::read_to_string(path).ok().and_then(|pem| core::key_kind(&Zeroizing::new(pem)))
 }
 

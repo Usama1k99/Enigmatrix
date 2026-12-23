@@ -40,6 +40,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## Use
 
 In the panel, choose a file, type or generate a key, and press **Encrypt** or **Decrypt**.
+To use an RSA key, press **Choose key…** and pick its file, or set a folder to list all its keys.
 In the terminal, start with `help`. Some examples:
 
 ```text

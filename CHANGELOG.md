@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [3.1.0] - 2026-12-23
+
+A clearer side panel. The engine and the file format are unchanged.
+
+### Added
+
+* **Remove the chosen file** with the ✕ on its card. The key and the RSA selection stay.
+* **Choose an RSA key from anywhere** with **Choose key…**, with or without an RSA folder. Keys from the folder stay listed beside it.
+* The panel says straight away when the selected RSA key is the wrong kind for the file, or isn't needed.
+* A button to go back to the suggested name after choosing another place to save.
+
+### Changed
+
+* **Save as** is now a card of its own, with the full file name in larger text and the folder under it. It also warns when an existing file will be replaced.
+* The confirmation shows the folder the result goes to.
+* Tighter, evenly aligned spacing, so more fits in a small window.
+* **Reset** is now **Reset all**, and is only available when there's something to clear.
+
 ## [3.0.0] - 2026-12-23
 
 Rewritten in Rust. Files encrypted with 2.7.0 and 2.8.0 decrypt exactly as before.
