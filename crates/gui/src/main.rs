@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use eframe::egui::{SystemTheme, ViewportBuilder, ViewportCommand, vec2};
 
-use crate::app::App;
+use crate::app::{App, WindowRequest};
 use crate::settings::{Settings, WindowMode};
 
 fn main() -> eframe::Result {
@@ -28,15 +28,16 @@ fn main() -> eframe::Result {
     let mut viewport = ViewportBuilder::default()
         .with_title(title)
         .with_app_id("enigmatrix")
-        .with_min_inner_size(vec2(960.0, 620.0))
-        .with_inner_size(vec2(1200.0, 800.0));
+        // `ui::titlebar` draws its own.
+        .with_decorations(false)
+        .with_min_inner_size(vec2(960.0, 650.0))
+        .with_inner_size(vec2(1200.0, 830.0));
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Enigmatrix.png")) {
         viewport = viewport.with_icon(icon);
     }
     viewport = match settings.window_mode() {
-        WindowMode::Fullscreen => viewport.with_fullscreen(true),
         WindowMode::Maximize => viewport.with_maximized(true),
-        mode => viewport.with_inner_size(ui::window_size(mode).unwrap_or(vec2(1200.0, 800.0))),
+        mode => viewport.with_inner_size(ui::window_size(mode).unwrap_or(vec2(1200.0, 830.0))),
     };
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     eframe::run_native(
@@ -48,7 +49,11 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             let wake: jobs::Wake = Arc::new(move || ctx.request_repaint());
             let cwd = std::env::current_dir().unwrap_or_default();
-            let app = App::new(settings, cwd, wake.clone());
+            let mut app = App::new(settings, cwd, wake.clone());
+            if app.settings.window_mode() == WindowMode::Fullscreen {
+                // Asking for it before the window exists leaves it at its normal size.
+                app.window.push(WindowRequest::Mode(WindowMode::Fullscreen));
+            }
             let file = std::env::args_os().nth(1).map(PathBuf::from);
             Ok(Box::new(ui::View::new(app, wake, file)))
         }),

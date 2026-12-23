@@ -69,6 +69,31 @@ pub fn open_folder(path: &Path) {
     let _ = Command::new(program).arg(path).spawn();
 }
 
+/// Have Windows 11 round the window's corners, which it only does by itself for windows
+/// with a system title bar. Earlier versions, and other systems, leave them as they are.
+pub fn round_corners(window: &eframe::Frame, round: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+        };
+        let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+        let corners = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        // SAFETY: the window is open, and `corners` is a 4-byte value that outlives the call.
+        unsafe {
+            DwmSetWindowAttribute(
+                handle.hwnd.get() as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corners).cast(),
+                size_of_val(&corners) as u32,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, round);
+}
+
 /// Group the window under its own taskbar entry.
 pub fn set_app_id() {
     #[cfg(windows)]
