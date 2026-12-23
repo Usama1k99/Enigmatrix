@@ -1,7 +1,7 @@
 //! Everything the app knows and does, without drawing. The side panel and the
 //! terminal both work through this.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -12,7 +12,7 @@ use enigmatrix_core::{self as core, KeyKind};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::bulk::{Bulk, Content, Item, Outcome, Search, count, identify};
-use crate::jobs::{End, Files, Job, Reporter, Wake};
+use crate::jobs::{End, FileBar, FileState, Files, Job, Reporter, Wake};
 use crate::paths;
 use crate::platform;
 use crate::services::{self, Field, How, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
@@ -28,6 +28,21 @@ pub enum WindowRequest {
 
 fn in_folder(file: &Path, folder: &Path) -> bool {
     file.extension().is_some_and(|x| x == "pem") && file.parent().is_some_and(|parent| paths::same_file(parent, folder))
+}
+
+/// The terminal's line for one of many files.
+fn file_line(file: &FileBar) -> (String, Style) {
+    let mut name = file.name.replace(['\n', '\r'], "?");
+    if let Some((end, _)) = name.char_indices().nth(44) {
+        name.replace_range(end.., "…");
+    }
+    let (note, style) = match file.state {
+        FileState::Working => ("", Style::Muted),
+        FileState::Done => ("", Style::Success),
+        FileState::Failed => ("  failed", Style::Error),
+        FileState::Cancelled => ("  cancelled", Style::Dim),
+    };
+    (format!("{}  {name}{note}", progress_bar((file.share * 1000.0) as u64, 1000)), style)
 }
 
 /// The file chosen in the panel.
@@ -149,8 +164,8 @@ type Then<T> = Box<dyn FnOnce(&mut App, T)>;
 pub struct Running {
     pub job: Job,
     live: Option<LiveId>,
-    /// The bar of the current file, above the one for all.
-    live_file: Option<LiveId>,
+    /// The bars of the files being worked on.
+    bars: HashMap<usize, LiveId>,
     shown: (u64, u64, Option<Files>),
     then: Then<End>,
 }
@@ -262,7 +277,7 @@ impl App {
             });
         }
         let job = Job::start(label, tracked, self.wake.clone(), run);
-        self.job = Some(Running { job, live: None, live_file: None, shown: (0, 0, None), then: Box::new(then) });
+        self.job = Some(Running { job, live: None, bars: HashMap::new(), shown: (0, 0, None), then: Box::new(then) });
     }
 
     /// Take in what has happened since the last frame.
@@ -284,27 +299,24 @@ impl App {
         let Some(running) = &mut self.job else { return };
         let (done, total) = running.job.progress();
         let now = (done, total, running.job.files());
-        if running.job.tracked && total > 0 && running.shown != now {
-            let mut bar = progress_bar(done, total);
-            if let Some(files) = &now.2 {
-                let mut name = files.name.replace(['\n', '\r'], "?");
-                if let Some((end, _)) = name.char_indices().nth(40) {
-                    name.replace_range(end.., "…");
-                }
-                let file = format!("File   {}  {name}", progress_bar((files.share * 1000.0) as u64, 1000));
-                // Rewritten for each file, so a thousand of them take no more room than one.
-                match running.live_file {
-                    Some(id) => self.screen.set_live(id, &file),
-                    None => running.live_file = Some(self.screen.live(&file)),
-                }
-                bar = format!("Total  {bar}  {} of {}", files.done, count(files.count));
-                if files.failed > 0 {
-                    bar += &format!(", {} failed", files.failed);
-                }
+        for bar in running.job.take_bars().into_values() {
+            let (text, style) = file_line(&bar);
+            // Each file keeps its line, below those of the files before it.
+            let known = running.bars.get(&bar.index).copied();
+            if !known.is_some_and(|id| self.screen.set_live(id, &text, style)) {
+                running.bars.insert(bar.index, self.screen.live(&text, style));
             }
-            match running.live {
-                Some(id) => self.screen.set_live(id, &bar),
-                None => running.live = Some(self.screen.live(&bar)),
+            if bar.state != FileState::Working {
+                running.bars.remove(&bar.index);
+            }
+        }
+        if running.job.tracked && total > 0 && running.shown != now {
+            let bar = progress_bar(done, total);
+            if let Some(files) = &now.2 {
+                let failed = if files.failed > 0 { format!(", {} failed", files.failed) } else { String::new() };
+                self.screen.pinned = Some(format!("Total  {bar}  {} of {}{failed}", files.done, count(files.count)));
+            } else if !running.live.is_some_and(|id| self.screen.set_live(id, &bar, Style::Muted)) {
+                running.live = Some(self.screen.live(&bar, Style::Muted));
             }
             if let Some(meter) = &mut self.meter {
                 meter.share = done as f32 / total as f32;
@@ -314,6 +326,9 @@ impl App {
         }
         let Some(end) = end else { return };
         let Some(running) = self.job.take() else { return };
+        if let Some(total) = self.screen.pinned.take() {
+            self.screen.plain(total);
+        }
         if running.job.tracked
             && let Some(meter) = &mut self.meter
         {
