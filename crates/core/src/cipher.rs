@@ -1,6 +1,3 @@
-#[cfg(any(unix, windows))]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -56,6 +53,20 @@ impl ZeroizeOnDrop for Workspace {}
 impl Cipher {
     pub fn new(key: &[u8]) -> Self {
         Self::with_backend(key, Backend::best())
+    }
+
+    /// The numbers of blocks this CPU can hash side by side, slowest first. Each lane
+    /// takes a subkey's worth of memory per thread.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn lane_counts() -> impl Iterator<Item = usize> {
+        Backend::available().into_iter().map(Backend::lanes)
+    }
+
+    /// Like [`Cipher::new`], hashing `lanes` blocks side by side.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn with_lanes(key: &[u8], lanes: usize) -> Self {
+        let backend = Backend::available().into_iter().find(|b| b.lanes() == lanes);
+        Self::with_backend(key, backend.expect("one of `lane_counts`"))
     }
 
     fn with_backend(key: &[u8], backend: Backend) -> Self {
@@ -182,26 +193,6 @@ impl Secret<'_> {
 /// 0 means every core.
 pub(crate) fn thread_count(asked: usize) -> usize {
     if asked > 0 { asked } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
-}
-
-/// Hands out ranges of blocks to worker threads.
-#[cfg(any(unix, windows))]
-pub(crate) struct Batches {
-    next: AtomicUsize,
-    batch: usize,
-    total: usize,
-}
-
-#[cfg(any(unix, windows))]
-impl Batches {
-    pub(crate) fn new(total: usize, batch: usize) -> Self {
-        Batches { next: AtomicUsize::new(0), batch, total }
-    }
-
-    pub(crate) fn take(&self) -> Option<(usize, usize)> {
-        let start = self.next.fetch_add(self.batch, Ordering::Relaxed);
-        (start < self.total).then(|| (start, self.batch.min(self.total - start)))
-    }
 }
 
 #[cfg(test)]

@@ -6,9 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
-  windows:
+  bench:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        args: ["", "--uncached"]
     steps:
       - uses: actions/checkout@v4
-      - run: cargo run --release -p enigmatrix-core --example io_probe
+      - uses: actions/checkout@v4
+        with: { ref: v3.0.0, path: old }
+      - run: cargo build --release -p enigmatrix-cli
+      - run: cargo build --release -p enigmatrix-cli --manifest-path old/Cargo.toml
+      - run: python crates/cli/bench.py --mb 1536 --rounds 5 --threads 1,2,3,4,8 ${{ matrix.args }} 3.0.0=old/target/release/enigmatrix-cli.exe order+pace=target/release/enigmatrix-cli.exe order:ENX_PACE=0=target/release/enigmatrix-cli.exe free+pace:ENX_ORDER=0=target/release/enigmatrix-cli.exe

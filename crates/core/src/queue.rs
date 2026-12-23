@@ -1,0 +1,768 @@
+//! Many files on one pool of threads.
+//!
+//! A thread takes the next few blocks of a file, as many as the CPU hashes side by
+//! side, and grows their subkeys. That is most of the work and needs no file access.
+//! Then it reads, transforms and writes them one by one. Any number of threads can do
+//! this for the same file, but its blocks are written in order: one that is early waits
+//! in memory. Order matters on Windows, which first fills any gap that a write leaves
+//! behind it with zeros.
+//!
+//! After that a thread looks for new work in any file, so threads move to where they
+//! help and a changed limit takes effect within milliseconds.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::Scope;
+use std::time::Instant;
+
+use zeroize::Zeroizing;
+
+use crate::cipher::thread_count;
+use crate::header::Info;
+use crate::output::Output;
+use crate::{BLOCK_SIZE, Cipher, Direction, Error, Header, PrivateKey, PublicKey, Result, Secret, Workspace};
+
+/// Files at a time when the caller doesn't say.
+const DEFAULT_FILES: usize = 4;
+/// Buffers per thread, on average, before early blocks have to wait.
+const BUFFERS: usize = 8;
+/// What the program needs besides its block buffers.
+const BASE_MEMORY: usize = 6 << 20;
+
+/// How much a [`Queue`] may use at once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits {
+    /// Most threads for all files together; 0 allows every core.
+    pub threads: usize,
+    /// Most files at a time; 0 leaves it to the engine.
+    pub files: usize,
+    /// Roughly the most memory to use, in bytes; 0 for no limit.
+    pub memory: usize,
+}
+
+/// Names a file in its [`Queue`].
+pub type Id = u64;
+
+/// One file to encrypt or decrypt.
+pub struct Task {
+    input: PathBuf,
+    output: PathBuf,
+    work: Work,
+}
+
+enum Work {
+    Encrypt { key: Zeroizing<Vec<u8>>, rsa: Option<PublicKey> },
+    DecryptWithKey(Zeroizing<Vec<u8>>),
+    DecryptWithRsa(PrivateKey),
+}
+
+impl Task {
+    /// See [`crate::encrypt_file`].
+    pub fn encrypt(input: &Path, output: &Path, key: &[u8], rsa: Option<&PublicKey>) -> Self {
+        let work = Work::Encrypt { key: key.to_vec().into(), rsa: rsa.cloned() };
+        Task { input: input.into(), output: output.into(), work }
+    }
+
+    /// See [`crate::decrypt_file`].
+    pub fn decrypt(input: &Path, output: &Path, secret: Secret<'_>) -> Self {
+        let work = match secret {
+            Secret::Key(key) => Work::DecryptWithKey(key.to_vec().into()),
+            Secret::PrivateKey(rsa) => Work::DecryptWithRsa(rsa.clone()),
+        };
+        Task { input: input.into(), output: output.into(), work }
+    }
+}
+
+/// What happens to a file. Events of one file never overlap.
+#[derive(Debug)]
+pub enum Event {
+    Started { blocks: u64 },
+    Progress { done: u64, total: u64 },
+    Finished(Result<()>),
+}
+
+/// Told about every [`Event`], from the worker threads. Returning
+/// [`ControlFlow::Break`] on progress cancels that file.
+pub type Listener<'a> = &'a (dyn Fn(Id, Event) -> ControlFlow<()> + Sync);
+
+/// Files to encrypt and decrypt with shared threads and memory.
+///
+/// Everything but [`Queue::run`] can be called at any time from any thread.
+pub struct Queue {
+    state: Mutex<State>,
+    /// There may be something new to do.
+    changed: Condvar,
+    /// A block was written, which may let an early one go ahead.
+    written: Condvar,
+    plan: Plan,
+}
+
+/// What follows from the memory limit.
+struct Plan {
+    /// Blocks a thread hashes side by side, with a subkey in memory for each.
+    lanes: usize,
+    threads: usize,
+    /// Block buffers over all files, not counting the one each file is writing.
+    buffers: usize,
+}
+
+struct State {
+    limits: Limits,
+    waiting: VecDeque<(Id, Task)>,
+    /// Files cancelled before they started.
+    dropped: Vec<Id>,
+    active: Vec<Active>,
+    /// Files being opened or put in place, which still count as active.
+    busy_files: Vec<(Id, PathBuf)>,
+    cancelled: Vec<Id>,
+    closed: bool,
+    next_id: Id,
+    working: usize,
+    idle: usize,
+    threads: usize,
+    /// Block buffers in use, and spare ones.
+    used: usize,
+    buffers: Vec<Vec<u8>>,
+    workspaces: Vec<Workspace>,
+    panicked: bool,
+}
+
+struct Active {
+    id: Id,
+    job: Arc<Job>,
+    /// Next block to hand out.
+    next: u64,
+    /// Blocks written, and those the listener knows of.
+    written: u64,
+    reported: u64,
+    writing: bool,
+    reporting: bool,
+    /// Finished blocks waiting for their turn to be written.
+    ready: BTreeMap<u64, Vec<u8>>,
+    /// Threads working on this file.
+    threads: usize,
+    pace: Pace,
+    failure: Option<Error>,
+}
+
+struct Job {
+    cipher: Cipher,
+    direction: Direction,
+    source: File,
+    source_start: u64,
+    source_size: u64,
+    output: Output,
+    output_path: PathBuf,
+    target_start: u64,
+    target_size: u64,
+    blocks: u64,
+}
+
+/// Seconds per block that reading, transforming and writing a file take, lately.
+#[derive(Default)]
+struct Pace([f64; 3]);
+
+const READ: usize = 0;
+const TRANSFORM: usize = 1;
+const WRITE: usize = 2;
+
+impl Pace {
+    fn note(&mut self, stage: usize, seconds: f64) {
+        let old = &mut self.0[stage];
+        *old = if *old == 0.0 { seconds } else { *old * 0.9 + seconds * 0.1 };
+    }
+
+    /// Threads that keep the disk busy. A file can't be written, nor on Windows read,
+    /// by two threads at once, so more would only wait for it.
+    fn threads(&self) -> usize {
+        if !knob("ENX_PACE") { return usize::MAX }
+        let [read, transform, write] = self.0;
+        if write == 0.0 {
+            return usize::MAX;
+        }
+        ((read + transform + write) / read.max(write).max(1e-9)).ceil() as usize * if knob("ENX_ORDER") { 1 } else { 2 } + 1
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    /// Transform the next blocks of this file.
+    Blocks(Id),
+    /// Open the first waiting file.
+    Start,
+    /// Tell the listener about a file cancelled before it started.
+    Dropped(Id),
+    /// Clear away a cancelled file that no thread works on.
+    Clear(Id),
+}
+
+impl Queue {
+    pub fn new(limits: Limits) -> Self {
+        Queue {
+            plan: Plan::new(&limits),
+            changed: Condvar::new(),
+            written: Condvar::new(),
+            state: Mutex::new(State {
+                limits,
+                waiting: VecDeque::new(),
+                dropped: Vec::new(),
+                active: Vec::new(),
+                busy_files: Vec::new(),
+                cancelled: Vec::new(),
+                closed: false,
+                next_id: 0,
+                working: 0,
+                idle: 0,
+                threads: 0,
+                used: 0,
+                buffers: Vec::new(),
+                workspaces: Vec::new(),
+                panicked: false,
+            }),
+        }
+    }
+
+    /// Add a file. It starts when there is room for it, in the order added.
+    ///
+    /// Fails if another unfinished file has the same output.
+    pub fn add(&self, mut task: Task) -> Result<Id> {
+        task.output = std::path::absolute(&task.output)?;
+        let mut state = self.lock();
+        if state.outputs().any(|path| same_path(path, &task.output)) {
+            return Err(Error::OutputInUse);
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        state.waiting.push_back((id, task));
+        drop(state);
+        self.changed.notify_all();
+        Ok(id)
+    }
+
+    /// Stop a file and discard its output. Files that already finished stay as they are.
+    pub fn cancel(&self, id: Id) {
+        let mut state = self.lock();
+        if let Some(at) = state.waiting.iter().position(|(waiting, _)| *waiting == id) {
+            state.waiting.remove(at);
+            state.dropped.push(id);
+        } else if let Some(file) = state.active.iter_mut().find(|f| f.id == id) {
+            file.failure.get_or_insert(Error::Cancelled);
+        } else if state.busy_files.iter().any(|(busy, _)| *busy == id) {
+            state.cancelled.push(id);
+        }
+        drop(state);
+        self.changed.notify_all();
+        self.written.notify_all();
+    }
+
+    pub fn cancel_all(&self) {
+        let state = self.lock();
+        let ids: Vec<Id> = (state.waiting.iter().map(|(id, _)| *id))
+            .chain(state.active.iter().map(|f| f.id))
+            .chain(state.busy_files.iter().map(|(id, _)| *id))
+            .collect();
+        drop(state);
+        ids.into_iter().for_each(|id| self.cancel(id));
+    }
+
+    /// Change the most threads for all files together, from the next chunk on; 0 allows
+    /// every core.
+    pub fn set_threads(&self, threads: usize) {
+        self.lock().limits.threads = threads;
+        self.changed.notify_all();
+    }
+
+    /// Change the most files at a time. Files that already started continue.
+    pub fn set_files(&self, files: usize) {
+        self.lock().limits.files = files;
+        self.changed.notify_all();
+    }
+
+    /// Let [`Queue::run`] return once every file is done. Files can still be added
+    /// until it does.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Work through the files, on this thread and as many others as help, until the
+    /// queue is closed and empty.
+    pub fn run(&self, listener: Listener<'_>) {
+        self.lock().threads = 1;
+        std::thread::scope(|scope| self.work(scope, listener));
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic elsewhere ends `run`; the state itself is always consistent.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Call after anything that may have made work available.
+    fn wake<'s>(&'s self, state: &mut State, scope: &'s Scope<'s, '_>, listener: Listener<'s>) {
+        if state.next(&self.plan).is_none() {
+            return;
+        }
+        if state.idle > 0 {
+            self.changed.notify_one();
+        } else if state.threads < state.thread_limit(&self.plan) {
+            state.threads += 1;
+            scope.spawn(move || self.work(scope, listener));
+        }
+    }
+
+    fn work<'s>(&'s self, scope: &'s Scope<'s, '_>, listener: Listener<'s>) {
+        /// Lets the other threads end if this one panics.
+        struct Alarm<'q>(&'q Queue);
+        impl Drop for Alarm<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.lock().panicked = true;
+                    self.0.changed.notify_all();
+                    self.0.written.notify_all();
+                }
+            }
+        }
+        let _alarm = Alarm(self);
+
+        let mut state = self.lock();
+        loop {
+            if state.panicked || state.finished() {
+                self.changed.notify_all();
+                return;
+            }
+            let Some(step) = state.next(&self.plan) else {
+                state.idle += 1;
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle -= 1;
+                continue;
+            };
+            state.working += 1;
+            match step {
+                Step::Blocks(id) => {
+                    let file = state.file(id);
+                    let first = file.next;
+                    file.next = (first + self.plan.lanes as u64).min(file.job.blocks);
+                    file.threads += 1;
+                    self.wake(&mut state, scope, listener);
+                    self.blocks(state, id, first, listener);
+                }
+                Step::Start => {
+                    let (id, task) = state.waiting.pop_front().expect("`next` saw it");
+                    state.busy_files.push((id, task.output.clone()));
+                    self.wake(&mut state, scope, listener);
+                    drop(state);
+                    self.start(id, task, listener);
+                }
+                Step::Dropped(id) => {
+                    state.dropped.retain(|dropped| *dropped != id);
+                    self.wake(&mut state, scope, listener);
+                    drop(state);
+                    let _ = listener(id, Event::Finished(Err(Error::Cancelled)));
+                }
+                Step::Clear(id) => self.retire(state, id, listener),
+            }
+            state = self.lock();
+            state.working -= 1;
+            self.wake(&mut state, scope, listener);
+        }
+    }
+
+    fn start(&self, id: Id, task: Task, listener: Listener<'_>) {
+        let job = Job::open(task, self.plan.lanes);
+        if let Ok(job) = &job {
+            let _ = listener(id, Event::Started { blocks: job.blocks });
+        }
+        let mut state = self.lock();
+        let failure = state.take_cancelled(id).then_some(Error::Cancelled);
+        match job {
+            Ok(job) if failure.is_none() && job.blocks > 0 => {
+                state.busy_files.retain(|(busy, _)| *busy != id);
+                state.active.push(Active {
+                    id,
+                    job: Arc::new(job),
+                    next: 0,
+                    written: 0,
+                    reported: 0,
+                    writing: false,
+                    reporting: false,
+                    ready: BTreeMap::new(),
+                    threads: 0,
+                    pace: Pace::default(),
+                    failure: None,
+                });
+            }
+            job => {
+                drop(state);
+                self.finish(id, job.and_then(|job| failure.map_or(Ok(job), Err)), listener);
+            }
+        }
+    }
+
+    /// Take the blocks from `first` up to the next multiple of the lanes through.
+    fn blocks(&self, mut state: MutexGuard<'_, State>, id: Id, first: u64, listener: Listener<'_>) {
+        let job = state.file(id).job.clone();
+        let workspace = state.workspaces.pop();
+        drop(state);
+
+        let count = (job.blocks - first).min(self.plan.lanes as u64) as usize;
+        let mut workspace = workspace.unwrap_or_else(|| job.cipher.workspace(self.plan.lanes));
+        let mut index = first;
+        let begun = Instant::now();
+        let mut hashing = None;
+        let result = job.cipher.each_subkey(first, count, &mut workspace, |key, scratch| {
+            let hashed = *hashing.get_or_insert_with(|| begun.elapsed().as_secs_f64() / count as f64);
+            let mut data = self.buffer(id, index)?;
+            let begun = Instant::now();
+            let result = job.read(index, &mut data);
+            let read = begun.elapsed().as_secs_f64();
+            if result.is_ok() {
+                job.cipher.transform(job.direction).apply(&mut data, key, scratch);
+            }
+            let transform = begun.elapsed().as_secs_f64() - read + hashed;
+
+            let mut state = self.lock();
+            let file = state.file(id);
+            file.pace.note(READ, read);
+            file.pace.note(TRANSFORM, transform);
+            if let Err(e) = result {
+                file.failure.get_or_insert(e);
+            }
+            if knob("ENX_ORDER") {
+                file.ready.insert(index, data);
+                self.write_ready(state, id, &job, listener);
+            } else {
+                drop(self.write(state, id, &job, index, data, listener));
+            }
+            index += 1;
+            Ok(())
+        });
+
+        let mut state = self.lock();
+        state.workspaces.push(workspace);
+        let file = state.file(id);
+        // The only failure here is that the file already failed.
+        debug_assert!(result.is_ok() || file.failure.is_some());
+        file.threads -= 1;
+        drop(job);
+        let over = file.failure.is_some() || file.reported == file.job.blocks;
+        if file.threads == 0 && over {
+            self.retire(state, id, listener);
+        }
+    }
+
+    /// A buffer for block `index`. Waits if too many are in use, unless this block is
+    /// the next to be written and so the one that frees others.
+    fn buffer(&self, id: Id, index: u64) -> Result<Vec<u8>> {
+        let mut state = self.lock();
+        loop {
+            let file = state.file(id);
+            if file.failure.is_some() {
+                return Err(Error::Cancelled);
+            }
+            let next = file.written == index || !knob("ENX_ORDER");
+            if next || state.used < state.buffer_limit(&self.plan) {
+                break;
+            }
+            state = self.written.wait(state).unwrap_or_else(|e| e.into_inner());
+            if state.panicked {
+                return Err(Error::Cancelled);
+            }
+        }
+        state.used += 1;
+        let buffer = state.buffers.pop();
+        drop(state);
+        Ok(buffer.unwrap_or_else(|| vec![0; BLOCK_SIZE]))
+    }
+
+    /// Write a block, unless the file failed, and report the progress.
+    fn write<'q>(
+        &'q self,
+        mut state: MutexGuard<'q, State>,
+        id: Id,
+        job: &Job,
+        index: u64,
+        data: Vec<u8>,
+        listener: Listener<'_>,
+    ) -> MutexGuard<'q, State> {
+        if state.file(id).failure.is_none() {
+            drop(state);
+            let begun = Instant::now();
+            let result = job.write(index, &data);
+            let took = begun.elapsed().as_secs_f64();
+            state = self.lock();
+            let file = state.file(id);
+            file.pace.note(WRITE, took);
+            match result {
+                Ok(()) => file.written += 1,
+                Err(e) => drop(file.failure.get_or_insert(e)),
+            }
+        }
+        state.used -= 1;
+        state.buffers.push(data);
+        self.written.notify_all();
+
+        if state.file(id).reporting {
+            return state;
+        }
+        state.file(id).reporting = true;
+        while state.file(id).reported < state.file(id).written && state.file(id).failure.is_none() {
+            let file = state.file(id);
+            file.reported += 1;
+            let progress = Event::Progress { done: file.reported, total: job.blocks };
+            drop(state);
+            let answer = listener(id, progress);
+            state = self.lock();
+            if answer.is_break() {
+                state.file(id).failure.get_or_insert(Error::Cancelled);
+            }
+        }
+        state.file(id).reporting = false;
+        state
+    }
+
+    /// Write the blocks whose turn it is, unless another thread is doing that. It will
+    /// see the ones this thread added.
+    fn write_ready<'q>(&'q self, mut state: MutexGuard<'q, State>, id: Id, job: &Job, listener: Listener<'_>) {
+        if state.file(id).writing {
+            return;
+        }
+        state.file(id).writing = true;
+        loop {
+            let file = state.file(id);
+            let failed = file.failure.is_some();
+            let index = file.written;
+            let next = if failed { file.ready.pop_first().map(|(_, data)| data) } else { file.ready.remove(&index) };
+            let Some(data) = next else { break };
+            state = self.write(state, id, job, index, data, listener);
+        }
+        state.file(id).writing = false;
+    }
+
+    /// Take a file that no thread works on any more off the list and finish it.
+    fn retire(&self, mut state: MutexGuard<'_, State>, id: Id, listener: Listener<'_>) {
+        let at = state.active.iter().position(|f| f.id == id).expect("still active");
+        let file = state.active.remove(at);
+        state.used -= file.ready.len();
+        state.busy_files.push((id, file.job.output_path.clone()));
+        drop(state);
+        let job = Arc::into_inner(file.job).expect("no thread is left on it");
+        self.finish(id, file.failure.map_or(Ok(job), Err), listener);
+    }
+
+    fn finish(&self, id: Id, job: Result<Job>, listener: Listener<'_>) {
+        let result = job.and_then(|job| job.output.finish());
+        let mut state = self.lock();
+        state.busy_files.retain(|(busy, _)| *busy != id);
+        state.take_cancelled(id);
+        drop(state);
+        // Last, so that the listener can add a file with the same output.
+        let _ = listener(id, Event::Finished(result));
+    }
+}
+
+impl State {
+    fn thread_limit(&self, plan: &Plan) -> usize {
+        thread_count(self.limits.threads).min(plan.threads)
+    }
+
+    fn buffer_limit(&self, plan: &Plan) -> usize {
+        (BUFFERS * self.thread_limit(plan)).min(plan.buffers)
+    }
+
+    fn finished(&self) -> bool {
+        self.closed
+            && self.waiting.is_empty()
+            && self.dropped.is_empty()
+            && self.active.is_empty()
+            && self.busy_files.is_empty()
+    }
+
+    fn outputs(&self) -> impl Iterator<Item = &Path> {
+        (self.waiting.iter().map(|(_, task)| task.output.as_path()))
+            .chain(self.active.iter().map(|f| f.job.output_path.as_path()))
+            .chain(self.busy_files.iter().map(|(_, path)| path.as_path()))
+    }
+
+    fn file(&mut self, id: Id) -> &mut Active {
+        self.active.iter_mut().find(|f| f.id == id).expect("a file stays while a thread works on it")
+    }
+
+    fn take_cancelled(&mut self, id: Id) -> bool {
+        let before = self.cancelled.len();
+        self.cancelled.retain(|c| *c != id);
+        self.cancelled.len() != before
+    }
+
+    /// The most useful thing to do now, if a thread may do it.
+    fn next(&self, plan: &Plan) -> Option<Step> {
+        if let Some(id) = self.dropped.first() {
+            return Some(Step::Dropped(*id));
+        }
+        if let Some(file) = self.active.iter().find(|f| f.threads == 0 && f.failure.is_some()) {
+            return Some(Step::Clear(file.id));
+        }
+        if self.working >= self.thread_limit(plan) {
+            return None;
+        }
+        // Help the files under way first. Another one starts only if they can't use the
+        // thread, because a disk is fastest when it serves few files.
+        let next = (self.active.iter())
+            .filter(|f| f.failure.is_none() && f.next < f.job.blocks && f.threads < f.pace.threads())
+            .min_by_key(|f| f.threads);
+        if let Some(file) = next {
+            return Some(Step::Blocks(file.id));
+        }
+        let files = if self.limits.files == 0 { DEFAULT_FILES } else { self.limits.files };
+        let room = self.active.len() + self.busy_files.len() < files;
+        (room && !self.waiting.is_empty()).then_some(Step::Start)
+    }
+}
+
+impl Plan {
+    fn new(limits: &Limits) -> Self {
+        let mut plan = Plan { lanes: 1, threads: 1, buffers: 0 };
+        // Wider hashing gains more than another thread, for the same memory.
+        for lanes in Cipher::lane_counts() {
+            if limits.memory == 0 {
+                plan = Plan { lanes, threads: usize::MAX, buffers: usize::MAX };
+                continue;
+            }
+            let blocks = limits.memory.saturating_sub(BASE_MEMORY) / BLOCK_SIZE;
+            let threads = blocks / (lanes + 2);
+            if threads > 0 {
+                plan = Plan { lanes, threads, buffers: blocks - threads * lanes };
+            }
+        }
+        plan
+    }
+}
+
+impl Job {
+    fn open(task: Task, lanes: usize) -> Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN,
+        );
+        let source = options.open(&task.input)?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: a plain system call on an open file, and only a hint.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+        let block = BLOCK_SIZE as u64;
+        if let Work::Encrypt { key, rsa } = &task.work {
+            let size = source.metadata()?.len();
+            let header = Header::for_plaintext(size, rsa.as_ref().map(|r| r.wrap(key)).transpose()?).to_bytes();
+            let start = header.len() as u64;
+            let target_size = start + size.next_multiple_of(block);
+            let output = Output::create(&task.output, target_size)?;
+            write_at(output.file(), &header, 0)?;
+            return Ok(Job {
+                cipher: Cipher::with_lanes(key, lanes),
+                direction: Direction::Encrypt,
+                source,
+                source_start: 0,
+                source_size: size,
+                output,
+                output_path: task.output,
+                target_start: start,
+                target_size,
+                blocks: size.div_ceil(block),
+            });
+        }
+        let info = Info::of(&source)?;
+        let cipher = match (&info.header.wrapped_key, &task.work) {
+            (None, Work::DecryptWithKey(key)) => Cipher::with_lanes(key, lanes),
+            (Some(wrapped), Work::DecryptWithRsa(rsa)) => Cipher::with_lanes(&rsa.unwrap(wrapped)?, lanes),
+            (None, _) => return Err(Error::NeedsKey),
+            (Some(_), _) => return Err(Error::NeedsPrivateKey),
+        };
+        let start = info.header.len() as u64;
+        Ok(Job {
+            cipher,
+            direction: Direction::Decrypt,
+            source,
+            source_start: start,
+            source_size: start + info.blocks * block,
+            output: Output::create(&task.output, info.plain_size)?,
+            output_path: task.output,
+            target_start: 0,
+            target_size: info.plain_size,
+            blocks: info.blocks,
+        })
+    }
+
+    /// Read a block, with zeros after the end of the file.
+    fn read(&self, index: u64, data: &mut [u8]) -> Result<()> {
+        let from = self.source_start + index * BLOCK_SIZE as u64;
+        let have = (self.source_size - from).min(data.len() as u64) as usize;
+        read_at(&self.source, &mut data[..have], from)?;
+        data[have..].fill(0);
+        Ok(())
+    }
+
+    fn write(&self, index: u64, data: &[u8]) -> Result<()> {
+        let to = self.target_start + index * BLOCK_SIZE as u64;
+        let keep = (self.target_size - to).min(data.len() as u64) as usize;
+        Ok(write_at(self.output.file(), &data[..keep], to)?)
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    if cfg!(windows) { fold(a) == fold(b) } else { a == b }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn knob(name: &str) -> bool { std::env::var(name).map_or(true, |v| v != "0") }

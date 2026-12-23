@@ -21,8 +21,28 @@ pub enum Error {
     },
     /// The PEM text isn't an RSA key of the expected kind.
     BadRsaKey(&'static str),
-    /// A progress callback asked to stop.
+    /// A progress callback asked to stop, or the file was cancelled.
     Cancelled,
+    /// Another unfinished file in the queue has the same output.
+    OutputInUse,
+}
+
+impl Error {
+    /// A short name for programs to test, which stays the same between versions.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::Io(e) if e.kind() == io::ErrorKind::StorageFull => "disk_full",
+            Error::Io(_) => "io",
+            Error::NotEncrypted => "not_encrypted",
+            Error::NeedsPrivateKey => "needs_rsa_key",
+            Error::NeedsKey => "needs_password",
+            Error::WrongPrivateKey => "wrong_rsa_key",
+            Error::KeyTooLongForRsa { .. } => "password_too_long",
+            Error::BadRsaKey(_) => "bad_rsa_key",
+            Error::Cancelled => "cancelled",
+            Error::OutputInUse => "output_in_use",
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -40,6 +60,7 @@ impl fmt::Display for Error {
             }
             Error::BadRsaKey(why) => f.write_str(why),
             Error::Cancelled => f.write_str("Cancelled"),
+            Error::OutputInUse => f.write_str("Another file in the queue has the same output"),
         }
     }
 }
