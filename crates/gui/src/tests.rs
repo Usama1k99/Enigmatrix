@@ -104,13 +104,13 @@ fn alerts_go_away() {
 fn help_and_basics() {
     let mut b = Bench::new("basics");
     assert!(b.run("help").contains("Encryption"));
-    assert!(b.run("help encrypt").contains("usage  encrypt <input> <output> <key> [rsa]"));
+    assert!(b.run("help encrypt").contains("usage  encrypt <input> <output> [key] [rsa]"));
     assert!(b.run("help misc").contains("ascii-art"));
     assert!(b.run("2**10").contains("1024"));
     assert!(b.run("1/0").contains("Division by zero"));
     assert!(b.run("encyrpt a b c").contains("Did you mean \"encrypt\""));
     assert!(b.run("say Hello, World!").contains("Hello, World!"));
-    assert!(b.run("encrypt a").contains("missing <output>, <key>"));
+    assert!(b.run("encrypt a").contains("missing <output>"));
     assert!(b.run("test a --b c").contains("\"b\": \"c\""));
     assert!(b.run("aliases enc").contains("encrypt | enc"));
     b.run("m --terminal");

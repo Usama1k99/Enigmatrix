@@ -115,24 +115,38 @@ fn secret<'a>(needs_rsa: bool, key: &'a Option<Text>, rsa: &'a Option<core::Priv
     }
 }
 
-/// Encrypt a file. `progress(blocks_done, blocks_total)` runs on the calling
+/// The key for a new file. Only one with RSA in format 2 can do without.
+fn new_key<'a>(key: &'a Option<Text>, rsa: &Option<core::PublicKey>, format: core::Format) -> PyResult<&'a [u8]> {
+    match key {
+        Some(key) => Ok(key.bytes()),
+        None if rsa.is_some() && format == core::Format::V2 => Ok(&[]),
+        None => Err(PyValueError::new_err("A key is needed to encrypt this")),
+    }
+}
+
+/// Encrypt a file with a key, or for the holder of a private RSA key. With `public_pem`,
+/// format 2 uses a random key and `key` can be left out.
+///
+/// `progress(blocks_done, blocks_total)` runs on the calling
 /// thread; raising in it cancels the job. `threads=0` uses every core. `format=1` makes
 /// a file that versions up to 3.2 can open.
 #[pyfunction]
-#[pyo3(signature = (input, output, key, public_pem=None, threads=0, progress=None, format=2))]
+#[pyo3(signature = (input, output, key=None, public_pem=None, threads=0, progress=None, format=2))]
 #[allow(clippy::too_many_arguments)]
 fn encrypt_file(
     py: Python<'_>,
     input: PathBuf,
     output: PathBuf,
-    key: Text,
+    key: Option<Text>,
     public_pem: Option<Text>,
     threads: usize,
     progress: Option<Py<PyAny>>,
     format: u64,
 ) -> PyResult<()> {
     let rsa = public_key(public_pem)?;
-    let task = core::Task::encrypt(&input, &output, key.bytes(), rsa.as_ref()).format(self::format(format)?);
+    let format = self::format(format)?;
+    let key = new_key(&key, &rsa, format)?;
+    let task = core::Task::encrypt(&input, &output, key, rsa.as_ref()).format(format);
     with_progress(py, progress, threads, |o| core::run(task, o)).map(drop)
 }
 
@@ -164,18 +178,19 @@ fn decrypt_file(
 
 /// Encrypt bytes into the contents of an encrypted file.
 #[pyfunction]
-#[pyo3(signature = (data, key, public_pem=None, threads=0, format=2))]
+#[pyo3(signature = (data, key=None, public_pem=None, threads=0, format=2))]
 fn encrypt_bytes<'py>(
     py: Python<'py>,
     data: Vec<u8>,
-    key: Text,
+    key: Option<Text>,
     public_pem: Option<Text>,
     threads: usize,
     format: u64,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let rsa = public_key(public_pem)?;
     let format = self::format(format)?;
-    let out = py.detach(|| core::encrypt_bytes_as(format, data, key.bytes(), rsa.as_ref(), threads)).map_err(error)?;
+    let key = new_key(&key, &rsa, format)?;
+    let out = py.detach(|| core::encrypt_bytes_as(format, data, key, rsa.as_ref(), threads)).map_err(error)?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -214,11 +229,14 @@ fn generate_keypair(py: Python<'_>, bits: usize) -> PyResult<(String, String)> {
     Ok((pair.private_pem.to_string(), pair.public_pem))
 }
 
-/// The key stored in an RSA-protected file.
+/// The password stored in an RSA-protected file of format 1. Format 2 stores none.
 #[pyfunction]
 fn unwrap_key<'py>(py: Python<'py>, path: PathBuf, private_pem: Text) -> PyResult<Bound<'py, PyBytes>> {
     let rsa = core::PrivateKey::from_pem(private_pem.pem()?).map_err(error)?;
     let info = core::Info::read(&path).map_err(error)?;
+    if info.format() != core::Format::V1 {
+        return Err(PyValueError::new_err("Only files of format 1 store the password"));
+    }
     let wrapped = info.header.wrapped_key.ok_or_else(|| error(core::Error::NeedsKey))?;
     Ok(PyBytes::new(py, &rsa.unwrap(&wrapped).map_err(error)?))
 }

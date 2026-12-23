@@ -20,7 +20,7 @@ const HELP: &str = "\
 Encrypt and decrypt files with Enigmatrix.
 
 Usage:
-  enigmatrix-cli encrypt -i <file> -o <file> [-k <key>] [--rsa <public.pem>]
+  enigmatrix-cli encrypt -i <file> -o <file> [-k <key> | --rsa <public.pem>]
   enigmatrix-cli decrypt -i <file> -o <file> [-k <key> | --rsa <private.pem>]
   enigmatrix-cli batch   [-k <key>] [--rsa <key.pem>]
   enigmatrix-cli info    -i <file>
@@ -29,7 +29,9 @@ Usage:
 Options:
   -k, --key <key>          The key. Other programs can see it here, so prefer the
                            ENIGMATRIX_KEY environment variable
-      --rsa <file>         RSA key (.pem) that wraps or unwraps the key
+      --rsa <file>         Encrypt for the holder of the private key to this public RSA
+                           key (.pem), instead of with a key; or decrypt with the
+                           private one
       --cores <n>          Most threads to use (default: all). Fewer run when the
                            disk is what limits the speed
       --max-memory <size>  Roughly the most memory to use, like 200M or 1G
@@ -215,7 +217,8 @@ impl Request {
             return Err(Problem::new("input_not_found", message));
         }
         let task = if self.encrypt {
-            let key = self.password()?;
+            // With RSA, format 2 uses a random key.
+            let key = if self.rsa.is_some() && self.format == Format::V2 { &[] } else { self.password()? };
             let rsa = self.rsa.as_deref().map(|p| Ok::<_, Problem>(PublicKey::from_pem(&read_pem(p)?)?)).transpose()?;
             Task::encrypt(&input, &output, key, rsa.as_ref()).format(self.format)
         } else if self.needs_private_key(&input)? {
@@ -355,7 +358,7 @@ fn run(args: Args) -> Result<ExitCode> {
                 match outcome.damaged_blocks {
                     0 if outcome.verified || mode == "encrypt" => {}
                     0 => eprintln!("Note: this file has no reliable check, so make sure that the result is right"),
-                    n => eprintln!("Warning: {n} damaged or missing blocks (1 MiB each) are wrong in the result"),
+                    n => eprintln!("Warning: {n} damaged or missing blocks are wrong in the result"),
                 }
             }
         }
@@ -375,8 +378,11 @@ fn run(args: Args) -> Result<ExitCode> {
             let info = Info::read(need(&args.input, "--input")?)?;
             let (rsa, format) = (info.needs_private_key(), info.format().number());
             if args.json {
-                let (size, blocks) = (info.plain_size, info.blocks);
-                println!("{}", json!({"status": "ok", "size": size, "blocks": blocks, "rsa": rsa, "format": format}));
+                let (size, blocks, block_size) = (info.plain_size, info.blocks, info.block_size());
+                let format = json!({"format": format, "block_size": block_size});
+                let mut json = json!({"status": "ok", "size": size, "blocks": blocks, "rsa": rsa});
+                json.as_object_mut().unwrap().extend(format.as_object().unwrap().clone());
+                println!("{json}");
             } else {
                 let rsa = if rsa { ", key protected by RSA" } else { "" };
                 println!("Encrypted with Enigmatrix, format {format}{rsa}");

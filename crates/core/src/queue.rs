@@ -25,7 +25,8 @@ use crate::cipher::thread_count;
 use crate::file_cipher::{HARDENING_KIB, Keyring};
 use crate::output::Output;
 use crate::{
-    BLOCK_SIZE, Cipher, Direction, Error, FileCipher, Format, Info, PrivateKey, PublicKey, Result, Secret, Workspace,
+    BLOCK_SIZE, Cipher, Direction, Error, FileCipher, Format, Info, PrivateKey, PublicKey, Result, Secret, V2_BLOCK,
+    Workspace,
 };
 
 /// Files at a time when the caller doesn't say.
@@ -33,8 +34,6 @@ const DEFAULT_FILES: usize = 4;
 /// What the program needs besides its block buffers, most of it for a moment when it
 /// opens a file.
 const BASE_MEMORY: usize = (4 << 20) + (HARDENING_KIB as usize) * 1024;
-/// Room for a block and its tag.
-const BUFFER: usize = BLOCK_SIZE + crate::header::TAG;
 
 /// How much a [`Queue`] may use at once.
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,13 +138,21 @@ pub struct Queue {
 
 /// What follows from the memory limit.
 struct Plan {
-    /// Blocks a thread hashes side by side, with a subkey in memory for each.
+    /// Blocks of format 1 that a thread hashes side by side, with a subkey in memory for
+    /// each.
     lanes: usize,
+    /// While there are files of format 1.
+    matrix: Share,
+    /// While there are none. Those of format 2 need no subkeys.
+    stream: Share,
+    /// Passwords to turn into keys at a time.
+    passwords: usize,
+}
+
+struct Share {
     threads: usize,
     /// Block buffers over all files, besides one for the next block of each.
     buffers: usize,
-    /// Passwords to turn into keys at a time.
-    passwords: usize,
 }
 
 struct State {
@@ -204,7 +211,7 @@ struct Job {
 /// Where the blocks are in one of the two files.
 struct Side {
     start: u64,
-    /// Bytes per block.
+    /// Bytes from one block to the next.
     stride: usize,
     /// Where the last block ends.
     end: u64,
@@ -428,7 +435,7 @@ impl Queue {
                 Step::Blocks(id) => {
                     let file = state.file(id);
                     let first = file.next;
-                    file.next = (first + self.plan.lanes as u64).min(file.job.blocks);
+                    file.next = (first + file.job.cipher.batch() as u64).min(file.job.blocks);
                     file.threads += 1;
                     self.wake(&mut state, scope, listener);
                     self.blocks(state, id, first, listener);
@@ -490,26 +497,29 @@ impl Queue {
         }
     }
 
-    /// Take the blocks from `first` up to the next multiple of the lanes through.
+    /// Take the next batch of blocks through.
     fn blocks(&self, mut state: MutexGuard<'_, State>, id: Id, first: u64, listener: Listener<'_>) {
         let job = state.file(id).job.clone();
+        if !state.any_matrix() {
+            state.workspaces.clear(); // the others hardly need any
+        }
         let workspace = state.workspaces.pop();
         drop(state);
 
-        let count = (job.blocks - first).min(self.plan.lanes as u64) as usize;
-        let mut workspace = workspace.unwrap_or_else(|| job.cipher.workspace(self.plan.lanes));
+        let count = (job.blocks - first).min(job.cipher.batch() as u64) as usize;
+        let mut workspace = workspace.unwrap_or_default();
         let mut index = first;
         let begun = Instant::now();
         let mut hashing = None;
         // The only failure is that the file has failed elsewhere, which it remembers.
-        let _ = job.cipher.each_subkey(first, count, &mut workspace, |key, scratch| {
+        let _ = job.cipher.each_subkey(first, count, &mut workspace, |subkey| {
             let hashed = *hashing.get_or_insert_with(|| begun.elapsed().as_secs_f64() / count as f64);
             let mut data = self.buffer(id, index)?;
+            data.resize(job.cipher.stored_len(index), 0);
             let begun = Instant::now();
             let result = job.read(index, &mut data);
             let read = begun.elapsed().as_secs_f64();
-            let result =
-                result.and_then(|()| job.cipher.block(index, &mut data[..job.cipher.stored_block()], key, scratch));
+            let result = result.and_then(|()| job.cipher.block(index, &mut data, subkey));
             let transform = begun.elapsed().as_secs_f64() - read + hashed;
 
             let mut state = self.lock();
@@ -562,7 +572,7 @@ impl Queue {
         state.used += 1;
         let buffer = state.buffers.pop();
         drop(state);
-        Ok(buffer.unwrap_or_else(|| vec![0; BUFFER]))
+        Ok(buffer.unwrap_or_default())
     }
 
     /// Write a block, unless the file failed, and report the progress.
@@ -656,13 +666,21 @@ impl Queue {
 }
 
 impl State {
+    fn any_matrix(&self) -> bool {
+        self.active.iter().any(|file| file.job.cipher.header().format() == Format::V1)
+    }
+
+    fn share<'p>(&self, plan: &'p Plan) -> &'p Share {
+        if self.any_matrix() { &plan.matrix } else { &plan.stream }
+    }
+
     fn thread_limit(&self, plan: &Plan) -> usize {
-        thread_count(self.limits.threads).min(plan.threads)
+        thread_count(self.limits.threads).min(self.share(plan).threads)
     }
 
     fn buffer_limit(&self, plan: &Plan) -> usize {
         // More of them made nothing faster.
-        self.thread_limit(plan).min(plan.buffers)
+        self.thread_limit(plan).min(self.share(plan).buffers)
     }
 
     fn finished(&self) -> bool {
@@ -693,21 +711,30 @@ impl State {
 impl Plan {
     /// The fastest arrangement within the memory limit.
     fn new(limits: &Limits) -> Self {
+        let all = || Share { threads: usize::MAX, buffers: usize::MAX };
         if limits.memory == 0 {
             let lanes = Cipher::lane_counts().last().expect("at least one");
-            return Plan { lanes, threads: usize::MAX, buffers: usize::MAX, passwords: DEFAULT_FILES };
+            return Plan { lanes, matrix: all(), stream: all(), passwords: DEFAULT_FILES };
         }
-        let blocks = limits.memory.saturating_sub(BASE_MEMORY) / BLOCK_SIZE;
-        let plans = Cipher::lane_counts().filter_map(|lanes| {
-            let threads = (blocks / (lanes + 2)).min(thread_count(0));
-            let password = (HARDENING_KIB as usize * 1024).div_ceil(BLOCK_SIZE);
-            let more_passwords = ((blocks - threads * (lanes + 2)) / password).min(DEFAULT_FILES - 1);
-            let buffers = blocks - threads * lanes - more_passwords * password;
-            (threads > 0).then_some(Plan { lanes, threads, buffers, passwords: 1 + more_passwords })
+        let cores = thread_count(0);
+        let password = HARDENING_KIB as usize * 1024;
+        let memory = limits.memory.saturating_sub(BASE_MEMORY);
+        // Only what the threads leave goes to more passwords at a time.
+        let spare = memory.saturating_sub(cores * 2 * V2_BLOCK) / password;
+        let more_passwords = spare.min(DEFAULT_FILES - 1);
+        let memory = memory - more_passwords * password;
+
+        let threads = (memory / (2 * V2_BLOCK)).clamp(1, cores);
+        let stream = Share { threads, buffers: memory / V2_BLOCK };
+        let blocks = memory / BLOCK_SIZE;
+        let shares = Cipher::lane_counts().filter_map(|lanes| {
+            let threads = (blocks / (lanes + 2)).min(cores);
+            (threads > 0).then(|| (lanes, Share { threads, buffers: blocks - threads * lanes }))
         });
         // A thread with 1, 4 or 8 lanes does about 300, 600 or 1000 MB/s.
-        let speed = |plan: &Plan| plan.threads.min(thread_count(limits.threads)) * (plan.lanes + 2);
-        plans.max_by_key(speed).unwrap_or(Plan { lanes: 1, threads: 1, buffers: 0, passwords: 1 })
+        let speed = |(lanes, share): &(usize, Share)| share.threads.min(thread_count(limits.threads)) * (lanes + 2);
+        let (lanes, matrix) = shares.max_by_key(speed).unwrap_or((1, Share { threads: 1, buffers: 0 }));
+        Plan { lanes, matrix, stream, passwords: 1 + more_passwords }
     }
 }
 
@@ -724,9 +751,11 @@ impl Job {
             Work::DecryptWithKey(key) => Self::decryption(&source, Secret::Key(key), force, lanes, keyring)?,
             Work::DecryptWithRsa(rsa) => Self::decryption(&source, Secret::PrivateKey(rsa), force, lanes, keyring)?,
         };
-        let (blocks, plain) = (cipher.blocks(), cipher.plain_size());
-        let encrypted = |end| Side { start: cipher.header().len() as u64, stride: cipher.stored_block(), end };
-        let plain = Side { start: 0, stride: BLOCK_SIZE, end: plain };
+        let blocks = cipher.blocks();
+        let plain = Side { start: 0, stride: cipher.block_size(), end: cipher.plain_size() };
+        // If the first block is a shorter one, there is no other.
+        let stride = (cipher.offset(1.min(blocks)) - cipher.offset(0)) as usize;
+        let encrypted = |end| Side { start: cipher.offset(0), stride, end };
         let encrypting = cipher.direction() == Direction::Encrypt;
         let (source_side, target_side) = if encrypting {
             (plain, encrypted(cipher.offset(blocks)))
@@ -751,7 +780,7 @@ impl Job {
         let info = Info::of(source, force)?;
         let cipher = FileCipher::decrypt_with(&info, secret, force, keyring, Some(lanes))?;
         if cipher.last_block_tells() && !force {
-            let mut last = vec![0; cipher.stored_block()];
+            let mut last = vec![0; BLOCK_SIZE];
             read_at(source, &mut last, cipher.offset(info.blocks - 1))?;
             cipher.check_last_block(&mut last)?;
         }
@@ -891,10 +920,13 @@ mod tests {
     fn memory_limits() {
         for megabytes in 1..200 {
             let plan = Plan::new(&Limits { memory: megabytes << 20, ..Limits::default() });
-            assert!(plan.threads > 0);
+            assert!(plan.matrix.threads > 0);
             // The three blocks are the least that works.
-            let used = plan.threads * plan.lanes + plan.buffers + (plan.passwords - 1) * 19;
-            assert!(used <= megabytes.saturating_sub(23).max(3), "{megabytes} MB");
+            assert!(plan.stream.threads > 0);
+            let left = (megabytes << 20usize).saturating_sub(BASE_MEMORY + (plan.passwords - 1) * (19 << 20));
+            let matrix = plan.matrix.threads * plan.lanes + plan.matrix.buffers;
+            assert!(matrix * BLOCK_SIZE <= left.max(3 * BLOCK_SIZE), "{megabytes} MB");
+            assert!(plan.stream.buffers * V2_BLOCK <= left, "{megabytes} MB");
         }
     }
 
@@ -948,7 +980,7 @@ mod tests {
     fn wrong_passwords_and_damage() {
         let dir = folder("damage");
         let [plain, enc, bad, out] = ["plain", "enc", "bad", "out"].map(|name| dir.join(name));
-        let data: Vec<u8> = (0..20 * BLOCK_SIZE + 77).map(|i| ((i * 7) >> 3) as u8).collect();
+        let data: Vec<u8> = (0..20 * V2_BLOCK + 77).map(|i| ((i * 7) >> 3) as u8).collect();
         fs::write(&plain, &data).unwrap();
         fs::write(&out, b"finished earlier").unwrap();
         let encrypt = |format| {
@@ -958,7 +990,7 @@ mod tests {
             queue.run(&|_, _| ControlFlow::Continue(()));
             fs::read(&enc).unwrap()
         };
-        let stored = BLOCK_SIZE + 16;
+        let stored = V2_BLOCK + 16;
         for ordered in [true, false] {
             let good = encrypt(Format::V2);
             let decrypt = |key: &[u8], force| decrypt(ordered, &bad, &out, key, force);
@@ -968,10 +1000,10 @@ mod tests {
             }
 
             let mut changed = good.clone();
-            changed[85 + 13 * stored + 1000] ^= 1;
+            changed[96 + 13 * stored + 1000] ^= 1;
             fs::write(&bad, &changed).unwrap();
             assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: Some(14) })));
-            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
+            fs::write(&bad, &good[..96 + 18 * stored + 500]).unwrap();
             assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: None })));
             assert_eq!(fs::read(&out).unwrap(), b"finished earlier");
 
@@ -980,12 +1012,14 @@ mod tests {
             assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 1 });
             let saved = fs::read(&out).unwrap();
             assert_eq!((saved.len(), saved.iter().zip(&data).filter(|(a, b)| a != b).count()), (data.len(), 1));
-            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
-            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 2 });
+            fs::write(&bad, &good[..96 + 18 * stored + 500]).unwrap();
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 3 });
             let saved = fs::read(&out).unwrap();
-            assert!(saved.len() == 20 * BLOCK_SIZE && saved[..19 * BLOCK_SIZE] == data[..19 * BLOCK_SIZE]);
+            // What is there of the block that was cut is right too.
+            let left = 18 * V2_BLOCK + 500;
+            assert!(saved.len() == left && saved == data[..left]);
             // Damage in the header: to the size, to the key check, and to the checksum.
-            for at in [6, 12, 50, 80] {
+            for at in [9, 13, 60, 80, 90] {
                 let mut changed = good.clone();
                 changed[at] ^= 0x40;
                 fs::write(&bad, &changed).unwrap();
