@@ -16,21 +16,22 @@ jobs:
       fail-fast: false
       matrix:
         args:
-          - "--mb 2048 --rounds 5 --threads 1,4,8"
-          - "--uncached --mb 2048 --threads 1,4"
-          - "--mb 4096 --threads 1,4"
-          - "--mb 200 --rounds 7 --threads 1,4"
-          - "--batch 2048,9x150"
-          - "--batch 10x200"
+          - "--batch 2048,9x150 --rounds 5"
+          - "--batch 10x200 --rounds 5"
+          - "--batch 200x3 --rounds 5"
+          - "--uncached --batch 1024,9x75 --rounds 3"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { ref: v3.0.0, path: old }
+      - uses: actions/checkout@v4
+        with: { ref: 31b66ff2dab5b9ee2005031ec9c4dcaacb40eab0, path: one }
+      - run: cargo build --release -p enigmatrix-cli --manifest-path one/Cargo.toml
       - run: cargo build --release -p enigmatrix-cli
       - run: cargo build --release -p enigmatrix-cli --manifest-path old/Cargo.toml
       - shell: bash
         run: |
-          python crates/cli/bench.py ${{ matrix.args }} 3.0.0=old/target/release/enigmatrix-cli.exe new=target/release/enigmatrix-cli.exe
+          python crates/cli/bench.py ${{ matrix.args }} 3.0.0=old/target/release/enigmatrix-cli.exe one=one/target/release/enigmatrix-cli.exe new=target/release/enigmatrix-cli.exe
   test:
     runs-on: windows-latest
     timeout-minutes: 20

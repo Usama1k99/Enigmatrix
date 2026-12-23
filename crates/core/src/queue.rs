@@ -313,17 +313,17 @@ impl Queue {
         if state.working >= state.thread_limit(&self.plan) {
             return None;
         }
-        // Help the files under way first. Another one starts only if they can't use the
-        // thread, because a disk is fastest when it serves few files.
+        let files = if state.limits.files == 0 { DEFAULT_FILES } else { state.limits.files };
+        let open = state.active.len() + state.busy_files.len();
+        let start = (open < files && !state.waiting.is_empty()).then_some(Step::Start);
+        // Threads get in each other's way less on different files.
+        if start.is_some() && open < state.thread_limit(&self.plan) {
+            return start;
+        }
         let next = (state.active.iter())
             .filter(|f| f.failure.is_none() && f.next < f.job.blocks && f.threads < f.pace.threads(self.ordered))
             .min_by_key(|f| f.threads);
-        if let Some(file) = next {
-            return Some(Step::Blocks(file.id));
-        }
-        let files = if state.limits.files == 0 { DEFAULT_FILES } else { state.limits.files };
-        let room = state.active.len() + state.busy_files.len() < files;
-        (room && !state.waiting.is_empty()).then_some(Step::Start)
+        next.map(|file| Step::Blocks(file.id)).or(start)
     }
 
     /// Call after anything that may have made work available.
