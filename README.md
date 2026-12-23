@@ -9,6 +9,7 @@ were made with `--format 1`.
 ## Features
 
 - **Fast.** It encrypts about 1 GB per second on one core, and uses as many cores as you allow. Many files share one pool of threads.
+  [Benchmarks](docs/BENCHMARKS.md)
 - **Small footprint.** Memory use doesn't grow with the size of the file.
 - **Notices mistakes.** A wrong key or a damaged file gives an error instead of garbage.
 - **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
