@@ -375,7 +375,9 @@ fn indented<R>(ui: &mut Ui, by: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 fn key_heading(ui: &mut Ui, app: &App) {
     let rsa_only = app.input.as_ref().is_some_and(|i| i.encrypted == Some(true));
+    let for_someone = app.rsa_file.is_some() && app.input.as_ref().is_some_and(|i| i.encrypted.is_none());
     let (hint, color) = match app.panel.key.chars().count() {
+        _ if for_someone => ("not used with an RSA key".to_owned(), PATINA),
         0 if rsa_only => ("not needed, the RSA key opens this file".to_owned(), PATINA),
         0 => (format!("at least {MIN_KEY_LEN} characters"), PATINA),
         n if n < MIN_KEY_LEN => {

@@ -1,6 +1,6 @@
 [package]
 name = "enigmatrix-core"
-description = "The Enigmatrix cipher: 1024x1024 matrix file encryption, SIMD accelerated and multi-threaded"
+description = "The Enigmatrix engine: fast, multi-threaded, authenticated file encryption"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
