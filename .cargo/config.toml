@@ -1,4 +1,0 @@
-# ChaCha20 with AVX-512, on processors that have it. The program finds out when it runs, and uses AVX2 or SSE2 on others.
-# A RUSTFLAGS environment variable replaces this, so it has to repeat the flag. A test notices if it's missing.
-[target.'cfg(target_arch = "x86_64")']
-rustflags = ["--cfg", "chacha20_avx512"]

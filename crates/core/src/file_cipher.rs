@@ -551,13 +551,6 @@ mod tests {
         file[header - 8..header].copy_from_slice(&sum[..8]);
     }
 
-    /// Everything works without it, but slower, so nobody would notice.
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn built_for_avx512_too() {
-        assert!(cfg!(chacha20_avx512), "RUSTFLAGS replaces .cargo/config.toml: add `--cfg chacha20_avx512` to it");
-    }
-
     /// Files must open in every later version, so this may never change. The hashes come
     /// from a separate implementation in Python.
     #[test]

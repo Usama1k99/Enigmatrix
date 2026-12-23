@@ -1,6 +1,5 @@
 //! Long work on its own thread, reporting back to the window.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -34,27 +33,9 @@ pub struct Files {
     pub count: usize,
     pub done: usize,
     pub failed: usize,
-    /// The ones being worked on.
-    pub active: Vec<FileBar>,
-}
-
-/// How far one of many files is.
-#[derive(Clone, PartialEq, Debug)]
-pub struct FileBar {
-    pub index: usize,
-    /// Its place among the active ones, which it keeps until it's done.
-    pub slot: usize,
+    /// The file being worked on, and how much of it is done.
     pub name: String,
     pub share: f32,
-    pub state: FileState,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FileState {
-    Working,
-    Done,
-    Failed,
-    Cancelled,
 }
 
 /// The side of a job its thread sees.
@@ -64,8 +45,6 @@ pub struct Reporter {
     total: AtomicU64,
     cancelled: AtomicBool,
     files: Mutex<Option<Files>>,
-    /// Bars that changed since the window last looked. Small files come and go in between.
-    bars: Mutex<BTreeMap<usize, FileBar>>,
     note: Mutex<Option<String>>,
 }
 
@@ -74,12 +53,9 @@ impl Reporter {
         self.cancelled.load(Relaxed)
     }
 
-    /// For many files: how far all of them are together, and the one that changed.
-    pub fn show(&self, done: u64, total: u64, files: Files, changed: Option<FileBar>) {
+    /// For many files: how far all of them are together, and which one is next.
+    pub fn show(&self, done: u64, total: u64, files: Files) {
         let mut shown = self.files.lock().unwrap();
-        if let Some(bar) = changed {
-            self.bars.lock().unwrap().insert(bar.index, bar);
-        }
         self.total.store(total, Relaxed);
         self.done.store(done, Relaxed);
         *shown = Some(files);
@@ -135,10 +111,6 @@ impl Job {
 
     pub fn files(&self) -> Option<Files> {
         self.reporter.files.lock().unwrap().clone()
-    }
-
-    pub fn take_bars(&self) -> BTreeMap<usize, FileBar> {
-        std::mem::take(&mut self.reporter.bars.lock().unwrap())
     }
 
     pub fn cancel(&self) {

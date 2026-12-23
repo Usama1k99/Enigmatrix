@@ -103,11 +103,7 @@ impl Console {
     fn output(&mut self, ui: &mut Ui, rect: Rect, app: &mut App, ux: &Ux) {
         let body = rect.shrink(2.0);
         ux.well(ui.painter(), body, 16.0, 2, CRT_GLASS);
-        let mut view = Rect::from_min_max(rect.min + vec2(22.0, 18.0), rect.max - vec2(10.0, 14.0));
-        if let Some(pinned) = &app.screen.pinned {
-            view.max.y -= PINNED;
-            pin(ui, Rect::from_min_max(pos2(body.left() + 3.0, view.bottom()), body.max - vec2(3.0, 3.0)), pinned);
-        }
+        let view = Rect::from_min_max(rect.min + vec2(22.0, 18.0), rect.max - vec2(10.0, 14.0));
         let mut inside = ui.new_child(UiBuilder::new().id_salt("console").max_rect(view));
         let ui = &mut inside;
         ui.visuals_mut().widgets.inactive.fg_stroke.color = CRT_DIM;
@@ -151,7 +147,6 @@ impl Console {
             let response = response.on_hover_cursor(egui::CursorIcon::Text);
             response.widget_info(|| {
                 let tail = app.screen.lines.iter().rev().take(20).rev().map(|l| l.text.as_str());
-                let tail = tail.chain(app.screen.pinned.as_deref());
                 WidgetInfo::labeled(Role::Label, true, tail.collect::<Vec<_>>().join("\n"))
             });
             let layout = |(line, range): &(usize, Range<usize>)| {
@@ -406,18 +401,6 @@ impl Console {
     }
 }
 
-/// The strip at the bottom of the glass for a line that stays in view.
-const PINNED: f32 = 34.0;
-
-fn pin(ui: &Ui, strip: Rect, text: &str) {
-    let painter = ui.painter();
-    let round = egui::CornerRadius { sw: 14, se: 14, ..Default::default() };
-    painter.rect_filled(strip, round, alpha(CRT_DIM, 0.35));
-    painter.hline(strip.x_range(), strip.top(), egui::Stroke::new(1.0, CRT_MUTED));
-    let at = pos2(strip.left() + 27.0, strip.center().y);
-    painter.with_clip_rect(strip).text(at, egui::Align2::LEFT_CENTER, text, theme::mono(FONT), CRT_BRIGHT);
-}
-
 fn job(line: &Line, range: Range<usize>, font: &egui::FontId) -> LayoutJob {
     let mut job = LayoutJob { break_on_newline: false, ..Default::default() };
     let mut from = 0;
@@ -472,7 +455,6 @@ fn scanlines(painter: &egui::Painter, view: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::screen::Style;
 
     fn rows(text: &str, columns: usize) -> Vec<&str> {
         wrap(text, columns).into_iter().map(|r| &text[r]).collect()
@@ -494,9 +476,9 @@ mod tests {
         screen.plain("one two three\nx");
         view.update(&mut screen, 8);
         assert_eq!((view.rows.len(), &view.starts[..]), (3, &[0, 2][..]));
-        let live = screen.live("0%", Style::Muted);
+        let live = screen.live("0%");
         view.update(&mut screen, 8);
-        screen.set_live(live, "something longer", Style::Muted);
+        screen.set_live(live, "something longer");
         view.update(&mut screen, 8);
         assert_eq!(view.starts, [0, 2, 3]);
         assert_eq!(view.rows.len(), 4, "a rewritten line stays one row");
