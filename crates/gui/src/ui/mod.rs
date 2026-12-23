@@ -7,7 +7,7 @@ mod relief;
 pub mod theme;
 mod widgets;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ const LAUNCH: f32 = 780.0;
 pub enum Ask {
     Input,
     Output,
+    RsaKey,
     RsaFolder { then_new_pair: bool },
 }
 
@@ -56,6 +57,13 @@ impl Dialogs {
                     dialog = dialog.set_directory(output.parent().unwrap_or(&app.cwd));
                 }
                 Box::new(move || dialog.save_file())
+            }
+            Ask::RsaKey => {
+                let chosen = app.rsa_file.as_deref().map(Path::new).and_then(Path::parent).filter(|p| p.is_absolute());
+                let folder = chosen.or(app.settings.rsa_folder().filter(|f| f.is_dir())).or(input_folder);
+                let dialog = dialog.set_title("Choose an RSA key").set_directory(folder.unwrap_or(&app.cwd));
+                let dialog = dialog.add_filter("RSA keys (*.pem)", &["pem"]).add_filter("All files", &["*"]);
+                Box::new(move || dialog.pick_file())
             }
             Ask::RsaFolder { .. } => {
                 let folder = app.settings.rsa_folder().unwrap_or(&app.cwd);
@@ -91,6 +99,7 @@ impl Dialogs {
         match ask {
             Ask::Input => app.use_file(&path),
             Ask::Output => app.use_output(&path),
+            Ask::RsaKey => app.use_rsa_file(&path),
             Ask::RsaFolder { then_new_pair } => match app.set_rsa_folder(&path) {
                 Ok(()) => {
                     app.screen.muted(format!("RSA folder: {}", path.display()));

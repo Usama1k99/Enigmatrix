@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use enigmatrix_core as core;
+use enigmatrix_core::{self as core, KeyKind};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::jobs::{End, Job, Reporter, Wake};
@@ -20,6 +20,10 @@ use crate::terminal::screen::{LiveId, Screen, Style, progress_bar};
 pub enum WindowRequest {
     Mode(WindowMode),
     Close,
+}
+
+fn in_folder(file: &Path, folder: &Path) -> bool {
+    file.extension().is_some_and(|x| x == "pem") && file.parent().is_some_and(|parent| paths::same_file(parent, folder))
 }
 
 /// The file chosen in the panel.
@@ -127,6 +131,8 @@ pub struct App {
     output_is_auto: bool,
     pub keys: Vec<RsaKey>,
     pub rsa_file: Option<String>,
+    /// A key picked from outside the RSA folder. It's listed first.
+    picked_key: Option<PathBuf>,
     pub panel: Panel,
     pub ui_mode: UiMode,
     pub toast: Option<Toast>,
@@ -153,6 +159,7 @@ impl App {
             output_is_auto: true,
             keys: vec![],
             rsa_file: None,
+            picked_key: None,
             panel: Panel::default(),
             ui_mode: settings.ui_mode(),
             toast: None,
@@ -310,6 +317,27 @@ impl App {
         }
     }
 
+    /// Let go of the chosen file, keeping the key and the RSA selection.
+    pub fn clear_input(&mut self) {
+        self.input = None;
+        self.output = None;
+        self.output_is_auto = true;
+        self.panel.plan = None;
+        self.panel.problems.retain(|p| p.field != Field::File);
+        self.screen.muted("No file selected.");
+    }
+
+    pub fn output_is_custom(&self) -> bool {
+        self.output.is_some() && !self.output_is_auto
+    }
+
+    /// Go back to the suggested name, next to the input.
+    pub fn suggest_output_again(&mut self) {
+        self.output_is_auto = true;
+        self.output = self.input.as_ref().map(|i| suggest_output(&i.path, i.likely_op()));
+        self.panel.problems.retain(|p| p.field != Field::File);
+    }
+
     pub fn use_output(&mut self, path: &Path) {
         let path = paths::absolute(path);
         if self.input.as_ref().is_some_and(|i| paths::same_file(&i.path, &path)) {
@@ -325,6 +353,18 @@ impl App {
 
     pub fn refresh_keys(&mut self) {
         self.keys = services::rsa_keys(self.settings.rsa_folder());
+        if let Some(path) =
+            self.picked_key.take_if(|p| !p.is_file() || self.settings.rsa_folder().is_some_and(|f| in_folder(p, f)))
+        {
+            // It's gone, or the folder lists it now.
+            if self.rsa_file.as_deref() == Some(&*path.to_string_lossy()) {
+                self.rsa_file = Some(paths::file_name(&path));
+            }
+        }
+        if let Some(path) = &self.picked_key {
+            let key = RsaKey { file: path.to_string_lossy().into_owned(), kind: services::detect(path) };
+            self.keys.insert(0, key);
+        }
         if !self.keys.iter().any(|k| Some(&k.file) == self.rsa_file.as_ref()) {
             self.rsa_file = None;
         }
@@ -335,9 +375,36 @@ impl App {
             return Err(Problem::new(Field::Rsa, format!("No such folder: \"{}\"", folder.display())));
         }
         self.settings.set_rsa_folder(folder);
-        self.rsa_file = None;
+        // A key of the same name in the new folder is another key.
+        self.rsa_file.take_if(|file| !Path::new(file).is_absolute());
         self.refresh_keys();
         Ok(())
+    }
+
+    /// Select a key file from anywhere, whether or not there's an RSA folder.
+    pub fn use_rsa_file(&mut self, path: &Path) {
+        let path = paths::absolute(path);
+        if services::detect(&path).is_none() {
+            let text = format!("\"{}\" isn't an RSA key in PEM format", paths::file_name(&path));
+            return self.panel.show(Problem::new(Field::Rsa, text));
+        }
+        self.rsa_file = Some(path.to_string_lossy().into_owned());
+        self.picked_key = Some(path);
+        self.refresh_keys();
+        self.panel_select_rsa(self.rsa_file.clone());
+    }
+
+    /// Advice about the RSA selection for the chosen file, before anything is run.
+    pub fn rsa_note(&self) -> Option<&'static str> {
+        let input = self.input.as_ref()?;
+        let chosen = self.keys.iter().find(|k| Some(&k.file) == self.rsa_file.as_ref());
+        match (input.encrypted, chosen.map(|k| k.kind)) {
+            (None, Some(Some(KeyKind::Private))) => Some("This is a private key. Encrypting needs a public one."),
+            (Some(true), Some(Some(KeyKind::Public))) => Some("This is a public key. The file needs its private one."),
+            (Some(true), None) => Some("Choose the private key that opens this file."),
+            (Some(false), Some(_)) => Some("Not needed: this file opens with its key alone."),
+            _ => None,
+        }
     }
 
     pub fn pair_exists(&self, name: &str) -> bool {
@@ -414,6 +481,10 @@ impl App {
         self.generate_pair(name);
     }
 
+    pub fn panel_is_empty(&self) -> bool {
+        self.input.is_none() && self.panel.key.is_empty() && self.rsa_file.is_none() && self.panel.problems.is_empty()
+    }
+
     /// Check the inputs and, if they're fine, ask for confirmation.
     pub fn panel_start(&mut self, op: Op) {
         self.panel.problems.clear();
@@ -472,6 +543,8 @@ impl App {
         self.output = None;
         self.output_is_auto = true;
         self.rsa_file = None;
+        self.picked_key = None;
+        self.refresh_keys();
         self.screen.line("Reset the file, key and RSA selection.", Style::Muted);
     }
 

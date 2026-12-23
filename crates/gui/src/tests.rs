@@ -258,6 +258,89 @@ fn panel_flow() {
 }
 
 #[test]
+fn letting_go_of_the_file() {
+    let mut b = Bench::new("clear");
+    b.plain();
+    let input = b.dir.join("plain.bin");
+    assert!(b.panel_is_empty());
+    b.use_file(&input);
+    *b.panel.key = "secret".into();
+    let elsewhere = b.dir.join("other.enx");
+    b.use_output(&elsewhere);
+    assert!(b.output_is_custom());
+    b.suggest_output_again();
+    assert_eq!((b.output.clone(), b.output_is_custom()), (Some(b.dir.join("plain.bin.enx")), false));
+    b.use_output(&elsewhere);
+    b.panel_start(Op::Encrypt);
+    b.clear_input();
+    assert!(b.input.is_none() && b.output.is_none() && b.panel.plan.is_none());
+    assert_eq!(b.panel.key.as_str(), "secret", "only the file is cleared");
+    // The next file gets its own suggestion.
+    b.use_file(&input);
+    assert_eq!(b.output, Some(b.dir.join("plain.bin.enx")));
+}
+
+#[test]
+fn rsa_key_from_anywhere() {
+    let mut b = Bench::new("any-key");
+    let data = b.plain();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures");
+    for folder in ["loose", "keys"] {
+        fs::create_dir(b.dir.join(folder)).unwrap();
+    }
+    let copy = |b: &Bench, kind: &str, to: &str| {
+        let to: PathBuf = b.dir.join(to).components().collect();
+        fs::copy(fixtures.join(format!("TEST_ONLY_{kind}.pem")), &to).unwrap();
+        to
+    };
+    let public = copy(&b, "public", "loose/public.pem");
+    let private = copy(&b, "private", "loose/private.pem");
+    let input = b.dir.join("plain.bin");
+    let full = |path: &PathBuf| Some(path.to_string_lossy().into_owned());
+
+    // Without an RSA folder.
+    b.use_rsa_file(&input);
+    assert!(b.panel.problem(Field::Rsa).unwrap().contains("isn't an RSA key") && b.rsa_file.is_none());
+    b.use_file(&input);
+    b.use_rsa_file(&private);
+    assert!(b.rsa_note().unwrap().contains("Encrypting needs a public one"));
+    b.use_rsa_file(&public);
+    assert_eq!((b.rsa_file.clone(), b.keys.len(), b.rsa_note()), (full(&public), 1, None));
+    *b.panel.key = "k3y!".into();
+    b.panel_start(Op::Encrypt);
+    b.panel_run();
+    b.wait();
+
+    // With a folder chosen as well: the folder's keys stay listed.
+    copy(&b, "public", "keys/public.pem");
+    let keys = b.dir.join("keys");
+    b.set_rsa_folder(&keys).unwrap();
+    assert_eq!((b.rsa_file.clone(), b.keys.len()), (full(&public), 2), "choosing a folder keeps the picked key");
+    let encrypted = b.dir.join("plain.bin.enx");
+    b.use_file(&encrypted);
+    assert!(b.rsa_note().unwrap().contains("needs its private one"));
+    b.use_rsa_file(&private);
+    assert_eq!(b.rsa_note(), None);
+    b.panel_start(Op::Decrypt);
+    let output = b.panel.plan.as_ref().unwrap().output.clone();
+    b.panel_run();
+    b.wait();
+    assert!(fs::read(output).unwrap() == data);
+
+    // A key inside the folder isn't listed twice.
+    let inside = b.dir.join("keys/public.pem");
+    b.use_rsa_file(&inside);
+    assert_eq!((b.rsa_file.as_deref(), b.keys.len()), (Some("public.pem"), 1));
+    b.use_rsa_file(&private);
+    fs::remove_file(&private).unwrap();
+    b.refresh_keys();
+    assert_eq!((b.rsa_file.clone(), b.keys.len()), (None, 1));
+    b.use_rsa_file(&public);
+    b.panel_reset();
+    assert!(b.panel_is_empty() && b.keys.len() == 1);
+}
+
+#[test]
 fn cancelling_leaves_nothing_behind() {
     let mut b = Bench::new("cancel");
     let big = fs::File::create(b.dir.join("big.bin")).unwrap();
