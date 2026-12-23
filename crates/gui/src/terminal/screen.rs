@@ -104,16 +104,16 @@ impl Screen {
         }
     }
 
-    /// A line `set_live` can rewrite.
+    /// A line `set_live` can rewrite. It's cut off, not wrapped, so it stays one row.
     pub fn live(&mut self, text: &str) -> LiveId {
         self.next_live += 1;
         let id = LiveId(self.next_live);
-        self.push(Item::Line(Line { live: Some(id), ..build(&[(text, Style::Muted)]) }));
+        self.push(Item::Line(Line { live: Some(id), art: true, ..build(&[(text, Style::Muted)]) }));
         id
     }
 
     pub fn set_live(&mut self, id: LiveId, text: &str) {
-        let new = Line { live: Some(id), ..build(&[(text, Style::Muted)]) };
+        let new = Line { live: Some(id), art: true, ..build(&[(text, Style::Muted)]) };
         if let Some(i) = self.lines.iter().rposition(|l| l.live == Some(id)) {
             self.lines[i] = new;
             self.changed(i);

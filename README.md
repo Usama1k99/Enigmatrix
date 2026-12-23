@@ -27,7 +27,7 @@ This makes two programs in `target/release`:
 
 | Program | What it is |
 | --- | --- |
-| `Enigmatrix` | The app. `Enigmatrix <file>` opens with that file chosen. It needs OpenGL 2.0 or newer. |
+| `Enigmatrix` | The app. `Enigmatrix <file or folder>…` opens with those chosen. It needs OpenGL 2.0 or newer. |
 | `enigmatrix-cli` | The command line, for scripts and other programs. Run it with `--help` for its options. |
 
 To build the Windows programs on Linux, install `mingw-w64`, then:
@@ -40,12 +40,16 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## Use
 
 In the panel, choose a file, type or generate a key, and press **Encrypt** or **Decrypt**.
+Choose or drop several files or a folder to do them all in one go. Each result goes next to its file, or into a
+folder you pick, and never replaces a file.
 To use an RSA key, press **Choose key…** and pick its file, or set a folder to list all its keys.
 In the terminal, start with `help`. Some examples:
 
 ```text
 encrypt video.mp4 video.enx "my key"
 decrypt video.enx video.mp4 "my key"
+encrypt photos vault "my key" --recursive
+decrypt *.enx . "my key"
 benchmark 4
 ```
 
