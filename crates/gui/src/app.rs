@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use enigmatrix_core::{self as core, KeyKind};
 use zeroize::{Zeroize, Zeroizing};
@@ -83,6 +83,9 @@ pub struct Meter {
     pub changed: Instant,
     pub seconds: f64,
 }
+
+/// How long anything that pops up stays.
+pub const ALERT_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastKind {
@@ -219,6 +222,8 @@ impl App {
             self.follow_job(end);
         }
         self.run_queued();
+        // Here and not where it's drawn, which only happens while the panel is open.
+        self.toast.take_if(|toast| toast.shown.elapsed() >= ALERT_TIME);
         if std::mem::take(&mut self.history.changed) {
             self.settings.save_history(&self.history.to_save());
         }
