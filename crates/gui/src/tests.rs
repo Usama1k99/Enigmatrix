@@ -128,27 +128,55 @@ fn folders() {
 fn round_trip_matches_the_core() {
     let mut b = Bench::new("round-trip");
     let data = b.plain();
-    b.run("encrypt plain.bin out.enx \"secret key\" -y");
-    let expected = core::encrypt_bytes(data.clone(), b"secret key", None, 2).unwrap();
-    assert!(b.read("out.enx") == expected, "differs from the core");
-    b.run("decrypt out.enx back.bin \"secret key\" -y");
-    assert!(b.read("back.bin") == data);
+    b.run("encrypt plain.bin out.emx \"secret key\" -y");
+    assert!(core::decrypt_bytes(b.read("out.emx"), core::Secret::Key(b"secret key"), 2).unwrap() == data);
+    let done = b.run("decrypt out.emx back.bin \"secret key\" -y");
+    assert!(b.read("back.bin") == data && !done.contains("no reliable check"), "{done}");
+
+    b.run("encrypt plain.bin old.emx \"secret key\" -y --format 1");
+    let expected = core::encrypt_bytes_as(core::Format::V1, data.clone(), b"secret key", None, 2).unwrap();
+    assert!(b.read("old.emx") == expected, "differs from the core");
+    let done = b.run("decrypt old.emx old.bin \"secret key\" -y");
+    assert!(b.read("old.bin") == data && done.contains("no reliable check"), "{done}");
     let saved = fs::read_to_string(b.dir.join("config.json")).unwrap();
     assert!(saved.contains("<key>") && !saved.contains("secret key"));
+}
+
+#[test]
+fn wrong_keys_and_damage() {
+    let mut b = Bench::new("damage");
+    let data = b.plain();
+    b.run("encrypt plain.bin out.emx \"secret key\" -y");
+    let wrong = b.run("decrypt out.emx back.bin \"other key\" -y");
+    assert!(wrong.contains("Error: Wrong password") && !b.dir.join("back.bin").exists(), "{wrong}");
+    let mut damaged = b.read("out.emx");
+    damaged[2_000_000] ^= 1;
+    fs::write(b.dir.join("out.emx"), &damaged).unwrap();
+    let refused = b.run("decrypt out.emx back.bin \"secret key\" -y");
+    assert!(refused.contains("damaged, at block 2") && refused.contains("--force"), "{refused}");
+    assert!(!b.dir.join("back.bin").exists());
+    let saved = b.run("decrypt out.emx back.bin \"secret key\" -y --force");
+    assert!(saved.contains("1 damaged or missing blocks"), "{saved}");
+    assert_eq!(b.read("back.bin").iter().zip(&data).filter(|(a, b)| a != b).count(), 1);
+    fs::write(b.dir.join("out.emx"), &damaged[..3_000_000]).unwrap();
+    let refused = b.run("decrypt out.emx back.bin \"secret key\" -y");
+    assert!(refused.contains("damaged or incomplete") && refused.contains("--force"), "{refused}");
+    b.run("decrypt out.emx back.bin \"secret key\" -y --force");
+    assert_eq!(b.read("back.bin")[..1 << 20], data[..1 << 20]);
 }
 
 #[test]
 fn keys_stay_out_of_the_saved_history() {
     let mut b = Bench::new("history");
     b.plain();
-    b.run("encrypt my file.bin out.enx hunter22 --oops");
-    b.run("encyrpt plain.bin out.enx hunter22");
-    b.submit("encrypt plain.bin a.enx hunter22 -y");
-    b.submit("encrypt plain.bin b.enx hunter22 -y");
+    b.run("encrypt my file.bin out.emx hunter22 --oops");
+    b.run("encyrpt plain.bin out.emx hunter22");
+    b.submit("encrypt plain.bin a.emx hunter22 -y");
+    b.submit("encrypt plain.bin b.emx hunter22 -y");
     let shown = b.screen.text();
-    assert!(shown.contains("Queued: encrypt plain.bin b.enx <key> -y"), "{shown}");
+    assert!(shown.contains("Queued: encrypt plain.bin b.emx <key> -y"), "{shown}");
     b.wait();
-    assert!(b.dir.join("b.enx").exists());
+    assert!(b.dir.join("b.emx").exists());
     // Still there to fix and retry.
     assert!(b.history.entries.iter().any(|e| e.contains("--oops")));
     let saved = fs::read_to_string(b.dir.join("config.json")).unwrap();
@@ -159,15 +187,15 @@ fn keys_stay_out_of_the_saved_history() {
 fn questions() {
     let mut b = Bench::new("questions");
     b.plain();
-    assert!(b.run("encrypt plain.bin out.enx \"secret key\"").contains("Encrypt this file? (y/n)"));
+    assert!(b.run("encrypt plain.bin out.emx \"secret key\"").contains("Encrypt this file? (y/n)"));
     assert!(b.question.is_some());
     assert!(b.run("what").contains("Type y to continue"));
     assert!(b.run("n").contains("Operation cancelled."));
-    assert!(b.question.is_none() && !b.dir.join("out.enx").exists());
-    b.run("encrypt plain.bin out.enx \"secret key\"");
+    assert!(b.question.is_none() && !b.dir.join("out.emx").exists());
+    b.run("encrypt plain.bin out.emx \"secret key\"");
     b.run("y");
-    assert!(b.dir.join("out.enx").exists());
-    assert!(b.run("encrypt plain.bin out.enx \"secret key\"").contains("already exists and will be replaced"));
+    assert!(b.dir.join("out.emx").exists());
+    assert!(b.run("encrypt plain.bin out.emx \"secret key\"").contains("already exists and will be replaced"));
     b.cancel_question();
 }
 
@@ -176,13 +204,13 @@ fn mistakes_are_explained() {
     let mut b = Bench::new("mistakes");
     b.plain();
     for (line, message) in [
-        ("encrypt nope.bin out.enx secret -y", "No such file"),
-        ("encrypt plain.bin no/out.enx secret -y", "No such folder"),
+        ("encrypt nope.bin out.emx secret -y", "No such file"),
+        ("encrypt plain.bin no/out.emx secret -y", "No such folder"),
         ("encrypt plain.bin ./plain.bin secret -y", "can't be the same file"),
-        ("encrypt plain.bin out.enx abc -y", "Use at least 4 characters"),
-        ("encrypt plain.bin out.enx <key> -y", "Replace <key> with your key"),
+        ("encrypt plain.bin out.emx abc -y", "Use at least 4 characters"),
+        ("encrypt plain.bin out.emx <key> -y", "Replace <key> with your key"),
         ("decrypt plain.bin out.bin secret -y", "wasn't encrypted with Enigmatrix"),
-        ("encrypt plain.bin out.enx secret nope -y", "RSA folder doesn't exist"),
+        ("encrypt plain.bin out.emx secret nope -y", "RSA folder doesn't exist"),
         ("prefer --cores 0", "Core count must be between"),
         ("rsa new x", "Choose a folder for RSA keys first"),
     ] {
@@ -203,16 +231,16 @@ fn rsa_round_trip() {
     }
     let listed = b.run("rsa dir keys");
     assert!(listed.contains("prv  t_private.pem") && listed.contains("pub  t_public.pem"), "{listed}");
-    b.run("encrypt plain.bin rsa.enx \"k3y!\" t_public -y");
-    let refused = b.run("decrypt rsa.enx back.bin k3y! -y");
+    b.run("encrypt plain.bin rsa.emx \"k3y!\" t_public -y");
+    let refused = b.run("decrypt rsa.emx back.bin k3y! -y");
     assert!(refused.contains("Choose its private key"), "{refused}");
-    let refused = b.run("decrypt rsa.enx back.bin --rsa t_public.pem -y");
+    let refused = b.run("decrypt rsa.emx back.bin --rsa t_public.pem -y");
     assert!(refused.contains("Decrypting needs a private key"), "{refused}");
-    b.run("decrypt rsa.enx back.bin --rsa t_private.pem -y");
+    b.run("decrypt rsa.emx back.bin --rsa t_private.pem -y");
     assert!(b.read("back.bin") == data);
     // The key chosen in the panel is used when none is given.
     b.run("rsa use t_private");
-    b.run("decrypt rsa.enx again.bin -y");
+    b.run("decrypt rsa.emx again.bin -y");
     assert!(b.read("again.bin") == data);
     // Replacing a pair is only ever done after asking.
     assert!(b.run("rsa new t").contains("already exists. Replace it?"));
@@ -227,7 +255,7 @@ fn panel_flow() {
     assert_eq!(b.panel.problem(Field::File), Some("Choose a file first"));
     let input = b.dir.join("plain.bin");
     b.use_file(&input);
-    assert_eq!(b.output, Some(b.dir.join("plain.bin.enx")));
+    assert_eq!(b.output, Some(b.dir.join("plain.bin.emx")));
     *b.panel.key = "ab".into();
     b.panel_start(Op::Encrypt);
     assert_eq!(b.panel.problem(Field::Key), Some("Use at least 4 characters"));
@@ -238,13 +266,13 @@ fn panel_flow() {
     assert!(b.panel.plan.is_some());
     b.panel_run();
     b.wait();
-    let encrypted = b.dir.join("plain.bin.enx");
-    assert!(b.read("plain.bin.enx") == core::encrypt_bytes(data.clone(), key.as_bytes(), None, 2).unwrap());
+    let encrypted = b.dir.join("plain.bin.emx");
+    assert!(core::decrypt_bytes(b.read("plain.bin.emx"), core::Secret::Key(key.as_bytes()), 2).unwrap() == data);
     let meter = b.meter.as_ref().unwrap();
     assert_eq!((meter.state, meter.share), (MeterState::Done, 1.0));
     assert_eq!(b.toast.as_ref().unwrap().folder, Some(b.dir.clone()));
     // The next run won't overwrite it, and the encrypted file is recognised.
-    assert_eq!(b.output, Some(b.dir.join("plain.bin (1).enx")));
+    assert_eq!(b.output, Some(b.dir.join("plain.bin (1).emx")));
     b.use_file(&encrypted);
     assert_eq!(b.input.as_ref().unwrap().likely_op(), Op::Decrypt);
     b.panel_start(Op::Decrypt);
@@ -265,11 +293,11 @@ fn letting_go_of_the_file() {
     assert!(b.panel_is_empty());
     b.use_file(&input);
     *b.panel.key = "secret".into();
-    let elsewhere = b.dir.join("other.enx");
+    let elsewhere = b.dir.join("other.emx");
     b.use_output(&elsewhere);
     assert!(b.output_is_custom());
     b.suggest_output_again();
-    assert_eq!((b.output.clone(), b.output_is_custom()), (Some(b.dir.join("plain.bin.enx")), false));
+    assert_eq!((b.output.clone(), b.output_is_custom()), (Some(b.dir.join("plain.bin.emx")), false));
     b.use_output(&elsewhere);
     b.panel_start(Op::Encrypt);
     b.clear_input();
@@ -277,7 +305,7 @@ fn letting_go_of_the_file() {
     assert_eq!(b.panel.key.as_str(), "secret", "only the file is cleared");
     // The next file gets its own suggestion.
     b.use_file(&input);
-    assert_eq!(b.output, Some(b.dir.join("plain.bin.enx")));
+    assert_eq!(b.output, Some(b.dir.join("plain.bin.emx")));
 }
 
 #[test]
@@ -316,7 +344,7 @@ fn rsa_key_from_anywhere() {
     let keys = b.dir.join("keys");
     b.set_rsa_folder(&keys).unwrap();
     assert_eq!((b.rsa_file.clone(), b.keys.len()), (full(&public), 2), "choosing a folder keeps the picked key");
-    let encrypted = b.dir.join("plain.bin.enx");
+    let encrypted = b.dir.join("plain.bin.emx");
     b.use_file(&encrypted);
     assert!(b.rsa_note().unwrap().contains("needs its private one"));
     b.use_rsa_file(&private);
@@ -345,12 +373,12 @@ fn cancelling_leaves_nothing_behind() {
     let mut b = Bench::new("cancel");
     let big = fs::File::create(b.dir.join("big.bin")).unwrap();
     big.set_len(2 << 30).unwrap();
-    b.submit("encrypt big.bin big.enx secret -y");
+    b.submit("encrypt big.bin big.emx secret -y");
     std::thread::sleep(Duration::from_millis(50));
     b.cancel_job();
     b.wait();
     assert!(b.screen.text().contains("Cancelled. No output"), "{}", b.screen.text());
-    b.submit("encrypt big.bin big.enx secret -y");
+    b.submit("encrypt big.bin big.emx secret -y");
     std::thread::sleep(Duration::from_millis(50));
     b.shut_down();
     let mut left: Vec<_> = fs::read_dir(&b.dir).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -415,7 +443,7 @@ fn previews_and_search() {
     let mut b = Bench::new("previews");
     b.run("echo preview check");
     b.plain();
-    b.run("encrypt plain.bin a.enx \"secret key\" -y");
+    b.run("encrypt plain.bin a.emx \"secret key\" -y");
     let mut typed = |text: &str| {
         b.prompt.text = text.into();
         b.prompt.cursor = text.len();
@@ -444,8 +472,9 @@ fn names_and_numbers() {
     assert_eq!(readable_time(0.4), "under a second");
     assert_eq!(readable_time(125.2), "about 2 min 5 s");
     let to = |name: &str, op| suggest_output(&PathBuf::from("/none").join(name), op).file_name().unwrap().to_owned();
-    assert_eq!(to("a.pdf", Op::Encrypt), "a.pdf.enx");
-    assert_eq!(to("a.pdf.enx", Op::Decrypt), "a.pdf");
+    assert_eq!(to("a.pdf", Op::Encrypt), "a.pdf.emx");
+    assert_eq!(to("a.pdf.emx", Op::Decrypt), "a.pdf");
     assert_eq!(to("a.pdf.EMX", Op::Decrypt), "a.pdf");
+    assert_eq!(to("a.pdf.enx", Op::Decrypt), "a.pdf");
     assert_eq!(to("a.pdf", Op::Decrypt), "a (decrypted).pdf");
 }

@@ -1,6 +1,7 @@
 # Enigmatrix Encryption Algorithm
 
-This describes the format as implemented since version 2.7.0. Version 3.0.0 computes the same thing faster.
+Sections 1 to 8 describe format 1, which versions 2.7.0 to 3.2.0 write. Section 9 describes format 2, which adds
+checks around the same cipher. The first byte tells them apart.
 
 ## 1. File layout
 
@@ -85,11 +86,56 @@ The result is identical, byte for byte. The work is not:
 - **Files whose size is an exact multiple of 1 MiB** lost their last 1 MiB when decrypted with 2.7.0. The encrypted
   files are complete, and 2.8.0 and later decrypt them in full.
 
-## 8. Limits
+## 8. Limits of format 1
 
 - There's no authentication, so a wrong key or a changed file isn't noticed.
 - There's no salt or nonce, so files encrypted with the same key share their subkeys. Someone who has one such file
   and its original can work out much about the others.
 - The key is hashed once, so short keys can be guessed quickly.
 
-Fixing these would need a new version of the format.
+Only a wrong key can usually be noticed: it turns the zeros that fill the last block into noise. That needs at least 16
+of them, so files whose size is a multiple of 1 MiB, or at most 15 bytes less, can't tell.
+
+## 9. Format 2
+
+Integers are little-endian.
+
+| Part | Size | Contents |
+| --- | --- | --- |
+| Magic | 4 bytes | `02 45 4E 58`: the number of the format, then `ENX` |
+| Flags | 1 byte | Bit 0: the password is stored in the file, wrapped with RSA. The others are `0` |
+| Plain size | 8 bytes | Size of the original file |
+| Salt | 16 bytes | Random. Files encrypted in one batch share it |
+| Nonce | 16 bytes | Random, and different for every file |
+| Wrapped password | 2 bytes + that many | Its length and itself. Only if bit 0 is set |
+| Key check | 16 bytes | Tells whether the password is right |
+| Header tag | 16 bytes | Shows that nobody changed anything above |
+| Checksum | 8 bytes | Shows accidental damage to anything above, without the password |
+| Blocks | 1 MiB + 16 bytes each | The encrypted block, then its tag |
+
+### 9.1 Keys
+
+1. `M = Argon2id(password, salt)`, version 1.3, with 19 MiB of memory (19,456 KiB), 2 passes and 1 lane. 32 bytes.
+2. Four values come from BLAKE3 in its key derivation mode, over `M ‖ nonce`. The contexts are
+   `Enigmatrix file format 2, cipher key`, and the same with `block tags`, `header tag` and `key check`. The last is
+   cut to 16 bytes.
+3. The cipher key takes the place of the raw key in sections 2 to 4. The last block is padded with zeros as before.
+
+### 9.2 Checks
+
+- **Block tag**: the first 16 bytes of keyed BLAKE3 over the block's number (8 bytes, from 0) and the encrypted block.
+- **Header tag**: the same over everything before it, with the key for the header.
+- **Checksum**: the first 8 bytes of BLAKE3, without a key, over everything before it.
+
+They are checked in this order when decrypting:
+
+1. The checksum, and whether the size of the file fits the plain size. If not, the file is damaged.
+2. The key check. If it differs, the password is wrong.
+3. The header tag. If it differs, someone changed the file on purpose.
+4. Each block's tag, before the block is decrypted.
+
+### 9.3 Limits of format 2
+
+- The cipher is still home-made, and hasn't been reviewed by cryptographers. The checks and the hardening of the
+  password use standard algorithms.
+- The size of the original file can be read without the password.

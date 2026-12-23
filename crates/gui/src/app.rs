@@ -262,7 +262,11 @@ impl App {
             Err(_) if end.cancelled() => self.screen.muted("Cancelled. No output file was written."),
             Err(e) => self.screen.error(format!("Error: {e}")),
         }
+        let note = end.note.clone();
         (running.then)(self, end);
+        if let Some(note) = note {
+            self.screen.line(&note, Style::Amber);
+        }
     }
 
     pub fn cancel_job(&mut self) {
@@ -494,7 +498,7 @@ impl App {
             (_, input) => input.map(|i| suggest_output(i, op)),
         };
         let rsa = self.rsa_file.as_deref();
-        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa) {
+        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa, false) {
             Ok(plan) => {
                 self.panel.plan = Some(plan);
                 // It would cover the buttons.
@@ -513,7 +517,7 @@ impl App {
         self.start_job(
             label,
             true,
-            move |job| plan.run(&job.progress()),
+            move |job| plan.run(job),
             move |app, end| match end.result {
                 Ok(()) => {
                     app.screen.success(format!("{} {}  →  {}", op.done(), input.display(), output.display()));

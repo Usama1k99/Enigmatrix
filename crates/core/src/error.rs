@@ -9,6 +9,17 @@ pub enum Error {
     Io(io::Error),
     /// The header or size doesn't fit the Enigmatrix format.
     NotEncrypted,
+    /// The password isn't the one the file was encrypted with.
+    WrongPassword,
+    /// The same for a file of format 1, where a damaged end looks no different.
+    WrongPasswordOrDamaged,
+    /// The file changed after it was encrypted, or a part of it is missing.
+    Damaged {
+        /// The block where it shows, counted from 1. None for the header or the size.
+        block: Option<u64>,
+    },
+    /// A later version encrypted the file, in a way this one doesn't know.
+    NeedsNewerVersion,
     /// The file was encrypted with an RSA public key and needs its private key.
     NeedsPrivateKey,
     /// No key was given for a file that isn't RSA-protected.
@@ -34,6 +45,9 @@ impl Error {
             Error::Io(e) if e.kind() == io::ErrorKind::StorageFull => "disk_full",
             Error::Io(_) => "io",
             Error::NotEncrypted => "not_encrypted",
+            Error::WrongPassword | Error::WrongPasswordOrDamaged => "wrong_password",
+            Error::Damaged { .. } => "damaged",
+            Error::NeedsNewerVersion => "needs_newer_version",
             Error::NeedsPrivateKey => "needs_rsa_key",
             Error::NeedsKey => "needs_password",
             Error::WrongPrivateKey => "wrong_rsa_key",
@@ -50,6 +64,11 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => e.fmt(f),
             Error::NotEncrypted => f.write_str("This file wasn't encrypted with Enigmatrix, or it's damaged"),
+            Error::WrongPassword => f.write_str("Wrong password"),
+            Error::WrongPasswordOrDamaged => f.write_str("Wrong password, or the end of this file is damaged"),
+            Error::Damaged { block: Some(block) } => write!(f, "This file is damaged, at block {block}"),
+            Error::Damaged { block: None } => f.write_str("This file is damaged or incomplete"),
+            Error::NeedsNewerVersion => f.write_str("This file needs a newer version of Enigmatrix"),
             Error::NeedsPrivateKey => {
                 f.write_str("This file was encrypted with an RSA key, so it needs the matching private key")
             }

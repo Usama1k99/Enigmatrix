@@ -7,47 +7,68 @@ use enigmatrix_core as core;
 use js_sys::{Error, Function};
 use wasm_bindgen::prelude::*;
 
-fn error(e: impl ToString) -> JsValue {
-    Error::new(&e.to_string()).into()
+fn error(e: core::Error) -> JsValue {
+    let error = Error::new(&e.to_string());
+    let set = |name: &str, value: JsValue| js_sys::Reflect::set(&error, &name.into(), &value);
+    let _ = set("code", e.code().into());
+    if let core::Error::Damaged { block: Some(block) } = e {
+        let _ = set("block", (block as f64).into());
+    }
+    error.into()
+}
+
+fn mistake(message: String) -> JsValue {
+    Error::new(&message).into()
 }
 
 /// Report after each block as `(percent, block, blocks)`.
-fn blocks(
-    cipher: &core::Cipher,
-    direction: core::Direction,
-    data: &mut [u8],
-    progress: Option<Function>,
-) -> Result<(), JsValue> {
-    let mut work = cipher.workspace(1);
-    let total = data.len() / core::BLOCK_SIZE;
-    for (i, block) in data.chunks_exact_mut(core::BLOCK_SIZE).enumerate() {
-        cipher.process(direction, i as u64, block, &mut work);
+fn blocks(file: &core::FileCipher, data: &mut [u8], progress: Option<Function>) -> Result<(), JsValue> {
+    let mut work = file.workspace(1);
+    let total = file.blocks();
+    for (i, block) in (0..).zip(data[file.header().len()..].chunks_exact_mut(file.stored_block())) {
+        file.process(i, block, &mut work).map_err(error)?;
         if let Some(f) = &progress {
-            let done = i + 1;
-            f.call3(&JsValue::NULL, &(done as f64 * 100.0 / total as f64).floor().into(), &done.into(), &total.into())?;
+            let done = (i + 1) as f64;
+            f.call3(
+                &JsValue::NULL,
+                &(done * 100.0 / total as f64).floor().into(),
+                &done.into(),
+                &(total as f64).into(),
+            )?;
         }
     }
     Ok(())
 }
 
 /// Encrypt a file's contents, optionally wrapping the key with a public RSA key.
+///
+/// `format` is 2 if left out. 1 is for versions up to 3.2.
 #[wasm_bindgen(js_name = encrypt)]
 pub fn encrypt(
     data: Vec<u8>,
     key: &str,
     public_pem: Option<String>,
     progress: Option<Function>,
+    format: Option<u32>,
 ) -> Result<Vec<u8>, JsValue> {
     if key.chars().count() < core::MIN_KEY_LEN {
-        return Err(error(format!("Key must be at least {} characters long", core::MIN_KEY_LEN)));
+        return Err(mistake(format!("Key must be at least {} characters long", core::MIN_KEY_LEN)));
     }
+    let format = match format {
+        Some(n) => core::Format::from_number(n.into()).ok_or_else(|| mistake(format!("There is no format {n}")))?,
+        None => core::Format::default(),
+    };
     let rsa = public_pem.filter(|p| !p.is_empty()).map(|p| core::PublicKey::from_pem(&p)).transpose().map_err(error)?;
-    let (mut out, start) = core::frame(data, key.as_bytes(), rsa.as_ref()).map_err(error)?;
-    blocks(&core::Cipher::new(key.as_bytes()), core::Direction::Encrypt, &mut out[start..], progress)?;
-    Ok(out)
+    let file = core::FileCipher::encrypt(data.len() as u64, key.as_bytes(), rsa.as_ref(), format).map_err(error)?;
+    let mut data = file.frame(data);
+    blocks(&file, &mut data, progress)?;
+    Ok(data)
 }
 
 /// Decrypt a file's contents with the key, or the private RSA key it was encrypted for.
+///
+/// A wrong key or damaged data throws an error whose `code` is `wrong_password` or
+/// `damaged`. Files of format 1 can't always tell.
 #[wasm_bindgen(js_name = decrypt)]
 pub fn decrypt(
     mut data: Vec<u8>,
@@ -65,10 +86,13 @@ pub fn decrypt(
         _ if info.needs_private_key() => return Err(error(core::Error::NeedsPrivateKey)),
         _ => return Err(error(core::Error::NeedsKey)),
     };
-    let cipher = secret.cipher(&info.header).map_err(error)?;
-    let start = info.header.len();
-    blocks(&cipher, core::Direction::Decrypt, &mut data[start..], progress)?;
-    core::unframe(&mut data, &info);
+    let file = core::FileCipher::decrypt(&info, secret).map_err(error)?;
+    if file.last_block_tells() {
+        let last = file.offset(file.blocks() - 1) as usize;
+        file.check_last_block(&mut data[last..].to_vec()).map_err(error)?;
+    }
+    blocks(&file, &mut data, progress)?;
+    file.unframe(&mut data);
     Ok(data)
 }
 

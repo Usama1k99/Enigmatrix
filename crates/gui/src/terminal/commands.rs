@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use enigmatrix_core::VERSION;
+use enigmatrix_core::{Format, VERSION};
 use serde_json::{Map, Value as Json};
 
 use super::parser::{Parsed, Value};
@@ -19,7 +19,18 @@ pub const BANNER: &str = include_str!("../../assets/banner.txt");
 
 type Done = Result<(), CommandError>;
 
-const CRYPTO_FLAGS: &[Flag] = &[Flag::switch("yes", &["y"], "Skip the confirmation")];
+const YES: Flag = Flag::switch("yes", &["y"], "Skip the confirmation");
+const ENCRYPT_FLAGS: &[Flag] = &[
+    Flag {
+        name: "format",
+        value: Some("n"),
+        choices: &["2", "1"],
+        help: "1 makes a file that versions up to 3.2 can open",
+        ..Flag::DEFAULT
+    },
+    YES,
+];
+const DECRYPT_FLAGS: &[Flag] = &[Flag::switch("force", &[], "Save what's left of a damaged file"), YES];
 const WINDOW_CHOICES: &[&str] = &["fullscreen", "maximize", "normal", "small"];
 
 const fn path_arg(name: &'static str, help: &'static str) -> Arg {
@@ -67,11 +78,11 @@ pub static COMMANDS: &[Command] = &[
             },
             Arg { required: false, ..path_arg("rsa", "Public RSA key in your RSA folder (optional)") },
         ],
-        flags: CRYPTO_FLAGS,
+        flags: ENCRYPT_FLAGS,
         details: "Paths are relative to the current folder (see cwd and cd).",
         examples: &[
-            "encrypt report.pdf report.pdf.enx \"my key\"",
-            "encrypt --input a.zip --output a.enx --key s3cret --rsa work_public.pem",
+            "encrypt report.pdf report.pdf.emx \"my key\"",
+            "encrypt --input a.zip --output a.emx --key s3cret --rsa work_public.pem",
         ],
         run: |app, a| crypto(app, Op::Encrypt, a),
         ..Command::DEFAULT
@@ -87,12 +98,12 @@ pub static COMMANDS: &[Command] = &[
             Arg { name: "key", flag: true, secret: true, help: "The key it was encrypted with", ..Arg::DEFAULT },
             Arg { required: false, ..path_arg("rsa", "Private RSA key, if it was encrypted with RSA") },
         ],
-        flags: CRYPTO_FLAGS,
+        flags: DECRYPT_FLAGS,
         details: "Give the key, or the private RSA key for files encrypted with RSA.\n\
                   Without --rsa, the key selected in the side panel is used.",
         examples: &[
-            "decrypt report.pdf.enx report.pdf \"my key\"",
-            "decrypt --input a.enx --output a.zip --rsa work_private.pem",
+            "decrypt report.pdf.emx report.pdf \"my key\"",
+            "decrypt --input a.emx --output a.zip --rsa work_private.pem",
         ],
         run: |app, a| crypto(app, Op::Decrypt, a),
         ..Command::DEFAULT
@@ -576,7 +587,10 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     let selected = app.rsa_file.clone().filter(|_| op == Op::Decrypt);
     let rsa = a.text("rsa").map(str::to_owned).or(selected);
     let key = a.text("key").unwrap_or_default();
-    let plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref())?;
+    let mut plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref(), a.on("force"))?;
+    if a.text("format") == Some("1") {
+        plan.format = Format::V1;
+    }
     if a.on("yes") {
         run_plan(app, plan);
         return Ok(());
@@ -597,7 +611,7 @@ fn run_plan(app: &mut App, plan: Plan) {
     app.start_job(
         label,
         true,
-        move |job| plan.run(&job.progress()),
+        move |job| plan.run(job),
         move |app, end| {
             if end.result.is_ok() {
                 app.screen.spans(&[(&done, Success), (&output, PathStyle)]);

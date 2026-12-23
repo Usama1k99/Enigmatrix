@@ -3,12 +3,14 @@
 A fast file encryption app with a graphical panel and a built-in retro terminal, written in Rust.
 The engine is a separate library, so other projects can use it too.
 
-Files encrypted with Enigmatrix 2.7.0 and 2.8.0 decrypt exactly as before.
+Files encrypted with any version since 2.7.0 still decrypt. Versions up to 3.2 can't open files from this one, unless they
+were made with `--format 1`.
 
 ## Features
 
 - **Fast.** Several blocks are processed at once with AVX2 or AVX-512, on as many cores as you allow. Many files share one pool of threads.
 - **Small footprint.** Memory use doesn't grow with the size of the file.
+- **Notices mistakes.** A wrong key or a damaged file gives an error instead of garbage.
 - **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
 - **Panel and terminal.** Drop a file on the panel, or type commands with completion, history and search.
 - **RSA keys.** Lock a file with someone's public key so that only their private key opens it.
@@ -44,8 +46,8 @@ To use an RSA key, press **Choose key…** and pick its file, or set a folder to
 In the terminal, start with `help`. Some examples:
 
 ```text
-encrypt video.mp4 video.enx "my key"
-decrypt video.enx video.mp4 "my key"
+encrypt video.mp4 video.emx "my key"
+decrypt video.emx video.mp4 "my key"
 benchmark 4
 ```
 
@@ -78,10 +80,9 @@ Keys are never saved there: a command that has one is remembered as `<key>`.
 The format is described in [Encryption Algorithm](Encryption%20Algorithm.md). It is a home-made cipher that
 hasn't been reviewed by cryptographers. In particular:
 
-- A wrong key isn't detected. It gives a file of noise.
-- Changes made to an encrypted file aren't detected either.
-- Every file encrypted with the same key uses the same subkeys. Use a different key for each file you care about.
-- Keys aren't slowed down against guessing, so use a long, random one. The panel can generate it.
+- Use a long, random key. Guessing is slowed down, but short keys can still be found. The panel can generate one.
+- Files in the old format 1 have no protection against changes, and share their subkeys if they share a key. Encrypt them
+  again if that matters to you.
 
 ## Contributing
 

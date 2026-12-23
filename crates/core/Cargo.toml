@@ -13,6 +13,8 @@ sha2 = "0.11"
 rsa = "0.10"
 zeroize = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+blake3 = { version = "1.8", features = ["zeroize"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

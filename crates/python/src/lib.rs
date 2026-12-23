@@ -9,17 +9,27 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use enigmatrix_core as core;
+use pyo3::create_exception;
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+
+create_exception!(enigmatrix, WrongPassword, PyValueError, "The file was encrypted with another key.");
+create_exception!(enigmatrix, Damaged, PyValueError, "The file changed after it was encrypted, or a part is missing.");
 
 fn error(e: core::Error) -> PyErr {
     match e {
         // Keeps errno, so Python sees FileNotFoundError, PermissionError...
         core::Error::Io(e) => PyErr::from(e),
         core::Error::Cancelled => PyOSError::new_err("Cancelled"),
+        core::Error::WrongPassword | core::Error::WrongPasswordOrDamaged => WrongPassword::new_err(e.to_string()),
+        core::Error::Damaged { .. } => Damaged::new_err(e.to_string()),
         e => PyValueError::new_err(e.to_string()),
     }
+}
+
+fn format(number: u64) -> PyResult<core::Format> {
+    core::Format::from_number(number).ok_or_else(|| PyValueError::new_err(format!("There is no format {number}")))
 }
 
 /// A key given as `str` or `bytes`.
@@ -47,8 +57,8 @@ fn with_progress(
     py: Python<'_>,
     progress: Option<Py<PyAny>>,
     threads: usize,
-    job: impl Send + FnOnce(core::Options<'_>) -> core::Result<()>,
-) -> PyResult<()> {
+    job: impl Send + FnOnce(core::Options<'_>) -> core::Result<core::Outcome>,
+) -> PyResult<core::Outcome> {
     let Some(progress) = progress else {
         return py.detach(|| job(core::Options { threads, progress: None })).map_err(error);
     };
@@ -106,9 +116,11 @@ fn secret<'a>(needs_rsa: bool, key: &'a Option<Text>, rsa: &'a Option<core::Priv
 }
 
 /// Encrypt a file. `progress(blocks_done, blocks_total)` runs on the calling
-/// thread; raising in it cancels the job. `threads=0` uses every core.
+/// thread; raising in it cancels the job. `threads=0` uses every core. `format=1` makes
+/// a file that versions up to 3.2 can open.
 #[pyfunction]
-#[pyo3(signature = (input, output, key, public_pem=None, threads=0, progress=None))]
+#[pyo3(signature = (input, output, key, public_pem=None, threads=0, progress=None, format=2))]
+#[allow(clippy::too_many_arguments)]
 fn encrypt_file(
     py: Python<'_>,
     input: PathBuf,
@@ -117,14 +129,21 @@ fn encrypt_file(
     public_pem: Option<Text>,
     threads: usize,
     progress: Option<Py<PyAny>>,
+    format: u64,
 ) -> PyResult<()> {
     let rsa = public_key(public_pem)?;
-    with_progress(py, progress, threads, |o| core::encrypt_file(&input, &output, key.bytes(), rsa.as_ref(), o))
+    let task = core::Task::encrypt(&input, &output, key.bytes(), rsa.as_ref()).format(self::format(format)?);
+    with_progress(py, progress, threads, |o| core::run(task, o)).map(drop)
 }
 
 /// Decrypt a file with the key, or with the private RSA key it was encrypted for.
+///
+/// Raises `WrongPassword` or `Damaged`. Returns whether the result is known to be right:
+/// False for files of format 1, which have no reliable check. `force=True` saves what it
+/// can of a damaged file, and returns False if any of it is wrong.
 #[pyfunction]
-#[pyo3(signature = (input, output, key=None, private_pem=None, threads=0, progress=None))]
+#[pyo3(signature = (input, output, key=None, private_pem=None, threads=0, progress=None, force=false))]
+#[allow(clippy::too_many_arguments)]
 fn decrypt_file(
     py: Python<'_>,
     input: PathBuf,
@@ -133,24 +152,30 @@ fn decrypt_file(
     private_pem: Option<Text>,
     threads: usize,
     progress: Option<Py<PyAny>>,
-) -> PyResult<()> {
+    force: bool,
+) -> PyResult<bool> {
     let rsa = private_key(private_pem)?;
-    let secret = secret(core::Info::read(&input).map_err(error)?.needs_private_key(), &key, &rsa)?;
-    with_progress(py, progress, threads, |o| core::decrypt_file(&input, &output, secret, o))
+    let header = std::fs::File::open(&input).map_err(Into::into).and_then(|mut f| core::Header::read(&mut f));
+    let secret = secret(header.map_err(error)?.wrapped_key.is_some(), &key, &rsa)?;
+    let task = core::Task::decrypt(&input, &output, secret);
+    let task = if force { task.force() } else { task };
+    with_progress(py, progress, threads, |o| core::run(task, o)).map(|outcome| outcome.verified)
 }
 
 /// Encrypt bytes into the contents of an encrypted file.
 #[pyfunction]
-#[pyo3(signature = (data, key, public_pem=None, threads=0))]
+#[pyo3(signature = (data, key, public_pem=None, threads=0, format=2))]
 fn encrypt_bytes<'py>(
     py: Python<'py>,
     data: Vec<u8>,
     key: Text,
     public_pem: Option<Text>,
     threads: usize,
+    format: u64,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let rsa = public_key(public_pem)?;
-    let out = py.detach(|| core::encrypt_bytes(data, key.bytes(), rsa.as_ref(), threads)).map_err(error)?;
+    let format = self::format(format)?;
+    let out = py.detach(|| core::encrypt_bytes_as(format, data, key.bytes(), rsa.as_ref(), threads)).map_err(error)?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -202,6 +227,8 @@ fn unwrap_key<'py>(py: Python<'py>, path: PathBuf, private_pem: Text) -> PyResul
 fn enigmatrix(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", core::VERSION)?;
     m.add("BLOCK_SIZE", core::BLOCK_SIZE)?;
+    m.add("WrongPassword", m.py().get_type::<WrongPassword>())?;
+    m.add("Damaged", m.py().get_type::<Damaged>())?;
     m.add_function(wrap_pyfunction!(encrypt_file, m)?)?;
     m.add_function(wrap_pyfunction!(decrypt_file, m)?)?;
     m.add_function(wrap_pyfunction!(encrypt_bytes, m)?)?;

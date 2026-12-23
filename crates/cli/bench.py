@@ -1,10 +1,11 @@
 """Compare engines: python bench.py [--mb 2048 | --batch 2048,9x150] [--threads 1,2,4,8,0] [--uncached] name=path ...
 
-Prints the median time, speed, CPU time and peak memory of decrypting one file.
+Prints the median time, speed, CPU time and peak memory of decrypting one file, or with
+--encrypt of encrypting it. Every engine decrypts files that it made itself.
 0 threads leaves the number to the engine. With --batch, decrypts several files with
 one process each (--jobs at a time, the threads shared out or not) and, where the
 engine has it, with its batch command. A name may end in environment variables
-for that run, as in "test:NAME=1=path".
+for that run, as in "test:NAME=1=path". "format=1" makes its files in that format.
 """
 import argparse, json, os, statistics, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -77,23 +78,35 @@ def compare(cases, rounds, before):
     return times
 
 
-def processes(engine, files, jobs, threads, env):
+def crypt(engine, mode, files, i, env, *more):
+    """The command for one file. `files` is the folder of an engine."""
+    source, target = (f"{files.parent}/{i}", f"{files}/{i}.new") if mode == "encrypt" else (f"{files}/{i}", f"{files}/{i}.out")
+    form = ["--format", env["format"]] if mode == "encrypt" and "format" in env else []
+    return [engine, mode, "-i", source, "-o", target, *form, *more]
+
+
+def processes(engine, mode, files, count, jobs, threads, env):
     """One process per file. The memory is that of the largest `jobs` added up."""
     begun = time.perf_counter()
     with ThreadPoolExecutor(jobs) as pool:
-        done = list(pool.map(lambda f: run([engine, "decrypt", "-i", f, "-o", f"{f}.out", "--cores", threads], env), files))
+        done = list(pool.map(lambda i: run(crypt(engine, mode, files, i, env, "--cores", threads), env), range(count)))
     peaks = sorted((r[3] for r in done), reverse=True)
     return time.perf_counter() - begun, sum(r[1] for r in done), sum(r[2] for r in done), sum(peaks[:jobs])
 
 
-def batch(engine, files, env):
-    add = [json.dumps({"command": "add", "mode": "decrypt", "input": str(f), "output": f"{f}.out"}) for f in files]
+def batch(engine, mode, files, count, env):
+    add = []
+    for i in range(count):
+        _, _, _, source, _, target, *form = crypt(engine, mode, files, i, env)
+        add.append({"command": "add", "mode": mode, "input": source, "output": target, **({"format": int(form[1])} if form else {})})
+    add = [json.dumps(command) for command in add]
     return run([engine, "batch"], env, "\n".join(add) + "\n")
 
 
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--mb", type=int, default=2048)
+    a.add_argument("--encrypt", action="store_true")
     a.add_argument("--batch")
     a.add_argument("--jobs", type=int, default=4)
     a.add_argument("--threads", default="1,2,4,8,0")
@@ -107,38 +120,44 @@ def main():
         name, path = engine.rsplit("=", 1)
         name, *env = name.split(":")
         engines.append((name, path, dict(v.split("=") for v in env)))
+    mode = "encrypt" if a.encrypt else "decrypt"
     sizes = []
     for part in (a.batch or str(a.mb)).split(","):
         times, _, size = part.rpartition("x")
         sizes += [int(size)] * int(times or 1)
 
     with tempfile.TemporaryDirectory(dir=a.folder) as d:
-        files = [Path(d) / str(i) for i in range(len(sizes))]
-        for file, size in zip(files, sizes):
-            random_file(f"{file}.plain", size)
-            run([engines[0][1], "encrypt", "-i", f"{file}.plain", "-o", file])
-            os.remove(f"{file}.plain")
+        d, count = Path(d), len(sizes)
+        for i, size in enumerate(sizes):
+            random_file(d / str(i), size)
+        for name, path, env in engines:
+            (d / name).mkdir()
+            for i in range(count):
+                run(crypt(path, "encrypt", d / name, i, env), env)
+                os.rename(d / name / f"{i}.new", d / name / str(i))
 
         def before():
-            for file in files:
-                Path(f"{file}.out").unlink(missing_ok=True)
-                if a.uncached:
-                    forget(file)
+            for old in [*d.glob("*/*.out"), *d.glob("*/*.new")]:
+                old.unlink()
+            if a.uncached:
+                for file in [*d.glob("[0-9]*"), *d.glob("*/*")]:
+                    if file.is_file():
+                        forget(file)
 
         cores, cases = os.cpu_count(), {}
         for name, path, env in engines:
             if a.batch:
                 share = max(1, cores // a.jobs)
-                cases[f"{name}, {a.jobs} processes x {share} threads"] = lambda p=path, e=env, s=share: processes(p, files, a.jobs, s, e)
-                cases[f"{name}, {a.jobs} processes x {cores} threads"] = lambda p=path, e=env: processes(p, files, a.jobs, cores, e)
+                cases[f"{name}, {a.jobs} processes x {share} threads"] = lambda p=path, e=env, f=d / name, s=share: processes(p, mode, f, count, a.jobs, s, e)
+                cases[f"{name}, {a.jobs} processes x {cores} threads"] = lambda p=path, e=env, f=d / name: processes(p, mode, f, count, a.jobs, cores, e)
                 if b"batch" in subprocess.run([path, "--help"], capture_output=True).stdout:
-                    cases[f"{name}, batch"] = lambda p=path, e=env: batch(p, files, e)
+                    cases[f"{name}, batch"] = lambda p=path, e=env, f=d / name: batch(p, mode, f, count, e)
         if not a.batch:
             for t in a.threads.split(","):
                 for name, path, env in engines:
-                    command = [path, "decrypt", "-i", files[0], "-o", f"{files[0]}.out", "--cores", t]
+                    command = crypt(path, mode, d / name, 0, env, "--cores", t)
                     cases[f"{t if t != '0' else 'auto':<5}{name}"] = lambda c=command, e=env: run(c, e)
-        print(f"{a.batch or a.mb} MB, {'uncached' if a.uncached else 'cached'}, {cores} cores")
+        print(f"{mode} {a.batch or a.mb} MB, {'uncached' if a.uncached else 'cached'}, {cores} cores")
         show(compare(cases, a.rounds, before), sum(sizes), max(map(len, cases)) + 1)
 
 

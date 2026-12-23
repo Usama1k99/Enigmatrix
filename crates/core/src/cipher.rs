@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha512};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::block::{Scratch, Transform, transforms};
 use crate::sha512::{Backend, MAX_LANES};
@@ -65,7 +65,6 @@ impl Cipher {
     }
 
     /// Like [`Cipher::new`], hashing `lanes` blocks side by side.
-    #[cfg(any(unix, windows))]
     pub(crate) fn with_lanes(key: &[u8], lanes: usize) -> Self {
         let backend = Backend::available().into_iter().find(|b| b.lanes() == lanes);
         Self::with_backend(key, backend.expect("one of `lane_counts`"))
@@ -181,11 +180,11 @@ pub enum Secret<'a> {
 }
 
 impl Secret<'_> {
-    /// The cipher for a file with this header.
-    pub fn cipher(self, header: &Header) -> Result<Cipher> {
+    /// The password of a file with this header.
+    pub(crate) fn key(self, header: &Header) -> Result<Zeroizing<Vec<u8>>> {
         match (&header.wrapped_key, self) {
-            (None, Secret::Key(key)) => Ok(Cipher::new(key)),
-            (Some(wrapped), Secret::PrivateKey(rsa)) => Ok(Cipher::new(&rsa.unwrap(wrapped)?)),
+            (None, Secret::Key(key)) => Ok(key.to_vec().into()),
+            (Some(wrapped), Secret::PrivateKey(rsa)) => rsa.unwrap(wrapped),
             (None, Secret::PrivateKey(_)) => Err(Error::NeedsKey),
             (Some(_), Secret::Key(_)) => Err(Error::NeedsPrivateKey),
         }

@@ -22,14 +22,19 @@ use std::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::cipher::thread_count;
-use crate::header::Info;
+use crate::file_cipher::{HARDENING_KIB, Keyring};
 use crate::output::Output;
-use crate::{BLOCK_SIZE, Cipher, Direction, Error, Header, PrivateKey, PublicKey, Result, Secret, Workspace};
+use crate::{
+    BLOCK_SIZE, Cipher, Direction, Error, FileCipher, Format, Info, PrivateKey, PublicKey, Result, Secret, Workspace,
+};
 
 /// Files at a time when the caller doesn't say.
 const DEFAULT_FILES: usize = 4;
-/// What the program needs besides its block buffers.
-const BASE_MEMORY: usize = 4 << 20;
+/// What the program needs besides its block buffers, most of it for a moment when it
+/// opens a file.
+const BASE_MEMORY: usize = (4 << 20) + (HARDENING_KIB as usize) * 1024;
+/// Room for a block and its tag.
+const BUFFER: usize = BLOCK_SIZE + crate::header::TAG;
 
 /// How much a [`Queue`] may use at once.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,6 +55,8 @@ pub struct Task {
     input: PathBuf,
     output: PathBuf,
     work: Work,
+    format: Format,
+    force: bool,
 }
 
 enum Work {
@@ -62,7 +69,7 @@ impl Task {
     /// See [`crate::encrypt_file`].
     pub fn encrypt(input: &Path, output: &Path, key: &[u8], rsa: Option<&PublicKey>) -> Self {
         let work = Work::Encrypt { key: key.to_vec().into(), rsa: rsa.cloned() };
-        Task { input: input.into(), output: output.into(), work }
+        Self::new(input, output, work)
     }
 
     /// See [`crate::decrypt_file`].
@@ -71,8 +78,35 @@ impl Task {
             Secret::Key(key) => Work::DecryptWithKey(key.to_vec().into()),
             Secret::PrivateKey(rsa) => Work::DecryptWithRsa(rsa.clone()),
         };
-        Task { input: input.into(), output: output.into(), work }
+        Self::new(input, output, work)
     }
+
+    fn new(input: &Path, output: &Path, work: Work) -> Self {
+        Task { input: input.into(), output: output.into(), work, format: Format::default(), force: false }
+    }
+
+    /// Encrypt into this format instead of the newest.
+    pub fn format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Decrypt whatever can be decrypted, even if parts are damaged or missing. The
+    /// [`Outcome`] says how many. A key that is surely wrong still fails.
+    pub fn force(mut self) -> Self {
+        self.force = true;
+        self
+    }
+}
+
+/// How a file that finished turned out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The output is known to be right. False for files of format 1, which have no sure
+    /// check, and if [`Task::force`] made it go on after a failed one.
+    pub verified: bool,
+    /// Blocks that are wrong or missing. Only [`Task::force`] lets that pass.
+    pub damaged_blocks: u64,
 }
 
 /// What happens to a file. Events of one file never overlap.
@@ -80,7 +114,7 @@ impl Task {
 pub enum Event {
     Started { blocks: u64 },
     Progress { done: u64, total: u64 },
-    Finished(Result<()>),
+    Finished(Result<Outcome>),
 }
 
 /// Told about every [`Event`], from the worker threads. Returning
@@ -99,6 +133,8 @@ pub struct Queue {
     plan: Plan,
     /// Write the blocks of a file in order. Windows needs it, others are faster without.
     ordered: bool,
+    /// None if the system has no random numbers, which every file then reports.
+    keyring: Option<Keyring>,
 }
 
 /// What follows from the memory limit.
@@ -108,6 +144,8 @@ struct Plan {
     threads: usize,
     /// Block buffers over all files, besides one for the next block of each.
     buffers: usize,
+    /// Passwords to turn into keys at a time.
+    passwords: usize,
 }
 
 struct State {
@@ -146,20 +184,38 @@ struct Active {
     /// Threads working on this file.
     threads: usize,
     pace: Pace,
+    /// Blocks that failed their check, if that's no reason to stop.
+    damaged: u64,
     failure: Option<Error>,
 }
 
 struct Job {
-    cipher: Cipher,
-    direction: Direction,
+    cipher: FileCipher,
     source: File,
-    source_start: u64,
-    source_size: u64,
+    source_side: Side,
     output: Output,
     output_path: PathBuf,
-    target_start: u64,
-    target_size: u64,
+    target_side: Side,
     blocks: u64,
+    /// Blocks that were cut off.
+    missing: u64,
+}
+
+/// Where the blocks are in one of the two files.
+struct Side {
+    start: u64,
+    /// Bytes per block.
+    stride: usize,
+    /// Where the last block ends.
+    end: u64,
+}
+
+impl Side {
+    /// Where a block starts, and how much of it there is.
+    fn block(&self, index: u64) -> (u64, usize) {
+        let at = self.start + index * self.stride as u64;
+        (at, self.end.saturating_sub(at).min(self.stride as u64) as usize)
+    }
 }
 
 /// Seconds per block that reading, transforming and writing a file take, lately.
@@ -202,9 +258,11 @@ enum Step {
 
 impl Queue {
     pub fn new(limits: Limits) -> Self {
+        let plan = Plan::new(&limits);
         Queue {
-            plan: Plan::new(&limits),
             ordered: cfg!(windows),
+            keyring: Keyring::new(plan.passwords).ok(),
+            plan,
             changed: Condvar::new(),
             written: Condvar::new(),
             state: Mutex::new(State {
@@ -397,11 +455,15 @@ impl Queue {
     }
 
     fn start(&self, id: Id, task: Task, listener: Listener<'_>) {
-        let job = Job::open(task, self.plan.lanes);
+        let keyring = self.keyring.as_ref().ok_or_else(|| io::Error::other("No random numbers").into());
+        let job = keyring.and_then(|keyring| Job::open(task, self.plan.lanes, keyring));
         if let Ok(job) = &job {
             let _ = listener(id, Event::Started { blocks: job.blocks });
         }
         let mut state = self.lock();
+        if state.closed && state.waiting.is_empty() {
+            self.keyring.iter().for_each(Keyring::last_file);
+        }
         let failure = state.take_cancelled(id).then_some(Error::Cancelled);
         match job {
             Ok(job) if failure.is_none() && job.blocks > 0 => {
@@ -417,12 +479,13 @@ impl Queue {
                     ready: BTreeMap::new(),
                     threads: 0,
                     pace: Pace::default(),
+                    damaged: 0,
                     failure: None,
                 });
             }
             job => {
                 drop(state);
-                self.finish(id, job.and_then(|job| failure.map_or(Ok(job), Err)), listener);
+                self.finish(id, job.and_then(|job| failure.map_or(Ok((job, 0)), Err)), listener);
             }
         }
     }
@@ -445,17 +508,17 @@ impl Queue {
             let begun = Instant::now();
             let result = job.read(index, &mut data);
             let read = begun.elapsed().as_secs_f64();
-            if result.is_ok() {
-                job.cipher.transform(job.direction).apply(&mut data, key, scratch);
-            }
+            let result =
+                result.and_then(|()| job.cipher.block(index, &mut data[..job.cipher.stored_block()], key, scratch));
             let transform = begun.elapsed().as_secs_f64() - read + hashed;
 
             let mut state = self.lock();
             let file = state.file(id);
             file.pace.note(READ, read);
             file.pace.note(TRANSFORM, transform);
-            if let Err(e) = result {
-                file.failure.get_or_insert(e);
+            match result {
+                Ok(intact) => file.damaged += !intact as u64,
+                Err(e) => drop(file.failure.get_or_insert(e)),
             }
             if self.ordered {
                 file.ready.insert(index, data);
@@ -499,7 +562,7 @@ impl Queue {
         state.used += 1;
         let buffer = state.buffers.pop();
         drop(state);
-        Ok(buffer.unwrap_or_else(|| vec![0; BLOCK_SIZE]))
+        Ok(buffer.unwrap_or_else(|| vec![0; BUFFER]))
     }
 
     /// Write a block, unless the file failed, and report the progress.
@@ -574,11 +637,15 @@ impl Queue {
         state.busy_files.push((id, file.job.output_path.clone()));
         drop(state);
         let job = Arc::into_inner(file.job).expect("no thread is left on it");
-        self.finish(id, file.failure.map_or(Ok(job), Err), listener);
+        self.finish(id, file.failure.map_or(Ok((job, file.damaged)), Err), listener);
     }
 
-    fn finish(&self, id: Id, job: Result<Job>, listener: Listener<'_>) {
-        let result = job.and_then(|job| job.output.finish());
+    fn finish(&self, id: Id, job: Result<(Job, u64)>, listener: Listener<'_>) {
+        let result = job.and_then(|(job, damaged)| {
+            let damaged_blocks = damaged + job.missing;
+            let verified = job.cipher.trusted() && damaged_blocks == 0;
+            job.output.finish().map(|()| Outcome { verified, damaged_blocks })
+        });
         let mut state = self.lock();
         state.busy_files.retain(|(busy, _)| *busy != id);
         state.take_cancelled(id);
@@ -628,78 +695,80 @@ impl Plan {
     fn new(limits: &Limits) -> Self {
         if limits.memory == 0 {
             let lanes = Cipher::lane_counts().last().expect("at least one");
-            return Plan { lanes, threads: usize::MAX, buffers: usize::MAX };
+            return Plan { lanes, threads: usize::MAX, buffers: usize::MAX, passwords: DEFAULT_FILES };
         }
         let blocks = limits.memory.saturating_sub(BASE_MEMORY) / BLOCK_SIZE;
         let plans = Cipher::lane_counts().filter_map(|lanes| {
-            let threads = blocks / (lanes + 2);
-            (threads > 0).then(|| Plan { lanes, threads, buffers: blocks - threads * lanes })
+            let threads = (blocks / (lanes + 2)).min(thread_count(0));
+            let password = (HARDENING_KIB as usize * 1024).div_ceil(BLOCK_SIZE);
+            let more_passwords = ((blocks - threads * (lanes + 2)) / password).min(DEFAULT_FILES - 1);
+            let buffers = blocks - threads * lanes - more_passwords * password;
+            (threads > 0).then_some(Plan { lanes, threads, buffers, passwords: 1 + more_passwords })
         });
         // A thread with 1, 4 or 8 lanes does about 300, 600 or 1000 MB/s.
         let speed = |plan: &Plan| plan.threads.min(thread_count(limits.threads)) * (plan.lanes + 2);
-        plans.max_by_key(speed).unwrap_or(Plan { lanes: 1, threads: 1, buffers: 0 })
+        plans.max_by_key(speed).unwrap_or(Plan { lanes: 1, threads: 1, buffers: 0, passwords: 1 })
     }
 }
 
 impl Job {
-    fn open(task: Task, lanes: usize) -> Result<Self> {
+    fn open(task: Task, lanes: usize, keyring: &Keyring) -> Result<Self> {
         let source = File::open(&task.input)?;
-        let block = BLOCK_SIZE as u64;
-        if let Work::Encrypt { key, rsa } = &task.work {
-            let size = source.metadata()?.len();
-            let header = Header::for_plaintext(size, rsa.as_ref().map(|r| r.wrap(key)).transpose()?).to_bytes();
-            let start = header.len() as u64;
-            let target_size = start + size.next_multiple_of(block);
-            let output = Output::create(&task.output, target_size)?;
-            write_at(output.file(), &header, 0)?;
-            return Ok(Job {
-                cipher: Cipher::with_lanes(key, lanes),
-                direction: Direction::Encrypt,
-                source,
-                source_start: 0,
-                source_size: size,
-                output,
-                output_path: task.output,
-                target_start: start,
-                target_size,
-                blocks: size.div_ceil(block),
-            });
-        }
-        let info = Info::of(&source)?;
-        let cipher = match (&info.header.wrapped_key, &task.work) {
-            (None, Work::DecryptWithKey(key)) => Cipher::with_lanes(key, lanes),
-            (Some(wrapped), Work::DecryptWithRsa(rsa)) => Cipher::with_lanes(&rsa.unwrap(wrapped)?, lanes),
-            (None, _) => return Err(Error::NeedsKey),
-            (Some(_), _) => return Err(Error::NeedsPrivateKey),
+        let force = task.force;
+        let (cipher, missing) = match &task.work {
+            Work::Encrypt { key, rsa } => {
+                let size = source.metadata()?.len();
+                let rsa = rsa.as_ref();
+                (FileCipher::encrypt_with(size, key, rsa, task.format, keyring, Some(lanes))?, 0)
+            }
+            Work::DecryptWithKey(key) => Self::decryption(&source, Secret::Key(key), force, lanes, keyring)?,
+            Work::DecryptWithRsa(rsa) => Self::decryption(&source, Secret::PrivateKey(rsa), force, lanes, keyring)?,
         };
-        let start = info.header.len() as u64;
-        Ok(Job {
-            cipher,
-            direction: Direction::Decrypt,
-            source,
-            source_start: start,
-            source_size: start + info.blocks * block,
-            output: Output::create(&task.output, info.plain_size)?,
-            output_path: task.output,
-            target_start: 0,
-            target_size: info.plain_size,
-            blocks: info.blocks,
-        })
+        let (blocks, plain) = (cipher.blocks(), cipher.plain_size());
+        let encrypted = |end| Side { start: cipher.header().len() as u64, stride: cipher.stored_block(), end };
+        let plain = Side { start: 0, stride: BLOCK_SIZE, end: plain };
+        let encrypting = cipher.direction() == Direction::Encrypt;
+        let (source_side, target_side) = if encrypting {
+            (plain, encrypted(cipher.offset(blocks)))
+        } else {
+            // Shorter than its blocks if it was cut off.
+            (encrypted(cipher.offset(blocks).min(source.metadata()?.len())), plain)
+        };
+        let output = Output::create(&task.output, target_side.end)?;
+        if encrypting {
+            write_at(output.file(), &cipher.header().to_bytes(), 0)?;
+        }
+        Ok(Job { cipher, source, source_side, output, output_path: task.output, target_side, blocks, missing })
+    }
+
+    fn decryption(
+        source: &File,
+        secret: Secret<'_>,
+        force: bool,
+        lanes: usize,
+        keyring: &Keyring,
+    ) -> Result<(FileCipher, u64)> {
+        let info = Info::of(source, force)?;
+        let cipher = FileCipher::decrypt_with(&info, secret, force, keyring, Some(lanes))?;
+        if cipher.last_block_tells() && !force {
+            let mut last = vec![0; cipher.stored_block()];
+            read_at(source, &mut last, cipher.offset(info.blocks - 1))?;
+            cipher.check_last_block(&mut last)?;
+        }
+        Ok((cipher, info.missing))
     }
 
     /// Read a block, with zeros after the end of the file.
     fn read(&self, index: u64, data: &mut [u8]) -> Result<()> {
-        let from = self.source_start + index * BLOCK_SIZE as u64;
-        let have = (self.source_size - from).min(data.len() as u64) as usize;
-        read_at(&self.source, &mut data[..have], from)?;
+        let (at, have) = self.source_side.block(index);
+        read_at(&self.source, &mut data[..have], at)?;
         data[have..].fill(0);
         Ok(())
     }
 
     fn write(&self, index: u64, data: &[u8]) -> Result<()> {
-        let to = self.target_start + index * BLOCK_SIZE as u64;
-        let keep = (self.target_size - to).min(data.len() as u64) as usize;
-        Ok(write_at(self.output.file(), &data[..keep], to)?)
+        let (at, keep) = self.target_side.block(index);
+        Ok(write_at(self.output.file(), &data[..keep], at)?)
     }
 }
 
@@ -771,14 +840,16 @@ mod tests {
         let dir = folder("same");
         let sizes = [0, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 13 * BLOCK_SIZE + 5];
         for ordered in [true, false] {
-            for (threads, files, memory) in [(1, 1, 1), (3, 2, 12 << 20), (8, 9, 40 << 20), (0, 0, 0)] {
+            for (threads, files, memory) in [(1, 1, 1), (3, 2, 30 << 20), (8, 9, 60 << 20), (0, 0, 0)] {
                 let mut queue = Queue::new(Limits { threads, files, memory });
                 queue.ordered = ordered;
                 let mut names = HashMap::new();
                 for size in sizes {
-                    let (input, output) = (dir.join(format!("{size}")), dir.join(format!("{size}.enx")));
+                    let (input, output) = (dir.join(format!("{size}")), dir.join(format!("{size}.emx")));
                     fs::write(&input, (0..size).map(|i| ((i * 7) >> 3) as u8).collect::<Vec<_>>()).unwrap();
-                    names.insert(queue.add(Task::encrypt(&input, &output, b"test key", None)).unwrap(), size);
+                    let format = if size % 2 == 0 { Format::V2 } else { Format::V1 };
+                    let task = Task::encrypt(&input, &output, b"test key", None).format(format);
+                    names.insert(queue.add(task).unwrap(), size);
                 }
                 queue.close();
                 let done = Mutex::new(HashMap::new());
@@ -799,7 +870,7 @@ mod tests {
                 });
                 assert_eq!(done.into_inner().unwrap().len(), sizes.len());
                 for size in sizes {
-                    let encrypted = fs::read(dir.join(format!("{size}.enx"))).unwrap();
+                    let encrypted = fs::read(dir.join(format!("{size}.emx"))).unwrap();
                     let plain = decrypt_bytes(encrypted, Secret::Key(b"test key"), 0).unwrap();
                     assert!(plain == fs::read(dir.join(format!("{size}"))).unwrap(), "{size} bytes");
                 }
@@ -822,7 +893,8 @@ mod tests {
             let plan = Plan::new(&Limits { memory: megabytes << 20, ..Limits::default() });
             assert!(plan.threads > 0);
             // The three blocks are the least that works.
-            assert!(plan.threads * plan.lanes + plan.buffers <= megabytes.saturating_sub(4).max(3), "{megabytes} MB");
+            let used = plan.threads * plan.lanes + plan.buffers + (plan.passwords - 1) * 19;
+            assert!(used <= megabytes.saturating_sub(23).max(3), "{megabytes} MB");
         }
     }
 
@@ -855,6 +927,93 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Decrypt one file with a queue of its own.
+    fn decrypt(ordered: bool, input: &Path, output: &Path, key: &[u8], force: bool) -> Result<Outcome> {
+        let task = Task::decrypt(input, output, Secret::Key(key));
+        let mut queue = Queue::new(Limits::default());
+        queue.ordered = ordered;
+        queue.add(if force { task.force() } else { task }).unwrap();
+        queue.close();
+        let result = Mutex::new(None);
+        queue.run(&|_, event| {
+            if let Event::Finished(outcome) = event {
+                *result.lock().unwrap() = Some(outcome);
+            }
+            ControlFlow::Continue(())
+        });
+        result.into_inner().unwrap().unwrap()
+    }
+
+    #[test]
+    fn wrong_passwords_and_damage() {
+        let dir = folder("damage");
+        let [plain, enc, bad, out] = ["plain", "enc", "bad", "out"].map(|name| dir.join(name));
+        let data: Vec<u8> = (0..20 * BLOCK_SIZE + 77).map(|i| ((i * 7) >> 3) as u8).collect();
+        fs::write(&plain, &data).unwrap();
+        fs::write(&out, b"finished earlier").unwrap();
+        let encrypt = |format| {
+            let queue = Queue::new(Limits::default());
+            queue.add(Task::encrypt(&plain, &enc, b"test key", None).format(format)).unwrap();
+            queue.close();
+            queue.run(&|_, _| ControlFlow::Continue(()));
+            fs::read(&enc).unwrap()
+        };
+        let stored = BLOCK_SIZE + 16;
+        for ordered in [true, false] {
+            let good = encrypt(Format::V2);
+            let decrypt = |key: &[u8], force| decrypt(ordered, &bad, &out, key, force);
+            fs::write(&bad, &good).unwrap();
+            for force in [false, true] {
+                assert!(matches!(decrypt(b"wrong key", force), Err(Error::WrongPassword)));
+            }
+
+            let mut changed = good.clone();
+            changed[85 + 13 * stored + 1000] ^= 1;
+            fs::write(&bad, &changed).unwrap();
+            assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: Some(14) })));
+            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
+            assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: None })));
+            assert_eq!(fs::read(&out).unwrap(), b"finished earlier");
+
+            // Forced, one wrong byte costs one byte, and a cut file keeps what's there.
+            fs::write(&bad, &changed).unwrap();
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 1 });
+            let saved = fs::read(&out).unwrap();
+            assert_eq!((saved.len(), saved.iter().zip(&data).filter(|(a, b)| a != b).count()), (data.len(), 1));
+            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 2 });
+            let saved = fs::read(&out).unwrap();
+            assert!(saved.len() == 20 * BLOCK_SIZE && saved[..19 * BLOCK_SIZE] == data[..19 * BLOCK_SIZE]);
+            // Damage in the header: to the size, to the key check, and to the checksum.
+            for at in [6, 12, 50, 80] {
+                let mut changed = good.clone();
+                changed[at] ^= 0x40;
+                fs::write(&bad, &changed).unwrap();
+                assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: None })));
+                assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 0 });
+                assert!(fs::read(&out).unwrap()[..data.len()] == data, "byte {at}");
+            }
+            fs::write(&bad, &good).unwrap();
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: true, damaged_blocks: 0 });
+
+            fs::write(&bad, encrypt(Format::V1)).unwrap();
+            assert!(matches!(decrypt(b"wrong key", false), Err(Error::WrongPasswordOrDamaged)));
+            assert!(fs::read(&out).unwrap() == data);
+            assert_eq!(decrypt(b"wrong key", true).unwrap(), Outcome { verified: false, damaged_blocks: 0 });
+            assert!(fs::read(&out).unwrap() != data);
+            assert_eq!(decrypt(b"test key", false).unwrap(), Outcome { verified: false, damaged_blocks: 0 });
+            assert!(fs::read(&out).unwrap() == data);
+            fs::write(&bad, &encrypt(Format::V1)[..9 + 2 * BLOCK_SIZE + 5]).unwrap();
+            assert!(matches!(decrypt(b"test key", false), Err(Error::NotEncrypted)));
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 1 });
+            let saved = fs::read(&out).unwrap();
+            assert!(saved.len() == 3 * BLOCK_SIZE && saved[..2 * BLOCK_SIZE] == data[..2 * BLOCK_SIZE]);
+            fs::write(&out, b"finished earlier").unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4, "no temporary files");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_failure_or_cancelled_file_leaves_the_others_alone() {
         let dir = folder("failure");
@@ -866,7 +1025,7 @@ mod tests {
             let add = |input: &Path, output| queue.add(Task::encrypt(input, &dir.join(output), b"test key", None));
             let good = add(&input, "good").unwrap();
             let cancelled = add(&input, "cancelled").unwrap();
-            let missing = add(&dir.join("missing"), "missing.enx").unwrap();
+            let missing = add(&dir.join("missing"), "missing.emx").unwrap();
             let waiting = add(&input, "waiting").unwrap();
             assert!(matches!(add(&input, "good"), Err(Error::OutputInUse)));
             queue.close();
@@ -874,7 +1033,7 @@ mod tests {
             let results = Mutex::new(HashMap::new());
             queue.run(&|id, event| {
                 if let Event::Finished(result) = event {
-                    results.lock().unwrap().insert(id, result.map_err(|e| e.code()));
+                    results.lock().unwrap().insert(id, result.map(drop).map_err(|e| e.code()));
                 } else if matches!(event, Event::Progress { done: 5, .. }) && id == cancelled {
                     return ControlFlow::Break(());
                 }

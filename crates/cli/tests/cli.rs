@@ -25,7 +25,7 @@ fn text(path: &Path) -> &str {
 #[test]
 fn round_trip() {
     let dir = folder("round-trip");
-    let (plain, encrypted, back) = (dir.join("a b.bin"), dir.join("a.enx"), dir.join("back.bin"));
+    let (plain, encrypted, back) = (dir.join("a b.bin"), dir.join("a.emx"), dir.join("back.bin"));
     fs::write(&plain, vec![7; 1 << 20]).unwrap();
     let out = run(&["encrypt", "-i", text(&plain), "-o", text(&encrypted), "-k", "test key"]);
     assert!(out.status.success(), "{out:?}");
@@ -38,7 +38,7 @@ fn round_trip() {
 #[test]
 fn bridge_mode() {
     let dir = folder("bridge");
-    let (plain, encrypted, progress) = (dir.join("a.mp4"), dir.join("a.enx"), dir.join("progress"));
+    let (plain, encrypted, progress) = (dir.join("a.mp4"), dir.join("a.emx"), dir.join("progress"));
     fs::write(&plain, b"video").unwrap();
     let args = |mode, input, key| -> Vec<String> {
         let common = ["--output", text(&encrypted), "--cores", "2", "--progress-file", text(&progress)];
@@ -124,9 +124,9 @@ fn batch_of_many_files() {
     for size in sizes {
         let plain = dir.join(format!("{size}"));
         fs::write(&plain, (0..size).map(|i| ((i * 7) >> 3) as u8).collect::<Vec<_>>()).unwrap();
-        encrypt.add(&size.to_string(), "encrypt", &plain, &dir.join(format!("{size}.enx")));
+        encrypt.add(&size.to_string(), "encrypt", &plain, &dir.join(format!("{size}.emx")));
     }
-    encrypt.add("missing", "encrypt", &dir.join("missing"), &dir.join("missing.enx"));
+    encrypt.add("missing", "encrypt", &dir.join("missing"), &dir.join("missing.emx"));
     encrypt.add("plain", "decrypt", &dir.join("1"), &dir.join("plain.out"));
     encrypt.send(json!({"command": "threads", "value": 1}));
     encrypt.send(json!({"command": "files", "value": 5}));
@@ -146,7 +146,7 @@ fn batch_of_many_files() {
 
     let mut decrypt = Batch::start(&[]);
     for size in sizes {
-        decrypt.add(&size.to_string(), "decrypt", &dir.join(format!("{size}.enx")), &dir.join(format!("{size}.out")));
+        decrypt.add(&size.to_string(), "decrypt", &dir.join(format!("{size}.emx")), &dir.join(format!("{size}.out")));
     }
     let (events, code) = decrypt.end();
     assert_eq!(code, Some(0));
@@ -164,18 +164,18 @@ fn batch_of_many_files() {
 #[test]
 fn batch_cancel_and_stop() {
     let dir = folder("cancel");
-    let (big, small, old) = (dir.join("big"), dir.join("small"), dir.join("2.enx"));
+    let (big, small, old) = (dir.join("big"), dir.join("small"), dir.join("2.emx"));
     fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
     fs::write(&small, b"small").unwrap();
     fs::write(&old, b"finished earlier").unwrap();
 
     let mut batch = Batch::start(&["--files", "1"]);
-    batch.add("1", "encrypt", &big, &dir.join("1.enx"));
-    batch.add("waiting", "encrypt", &big, &dir.join("waiting.enx"));
+    batch.add("1", "encrypt", &big, &dir.join("1.emx"));
+    batch.add("waiting", "encrypt", &big, &dir.join("waiting.emx"));
     batch.wait("progress");
-    batch.add("1", "encrypt", &small, &dir.join("x.enx"));
+    batch.add("1", "encrypt", &small, &dir.join("x.emx"));
     assert_eq!(batch.wait("error")["code"], "bad_command", "that id is taken");
-    batch.add("same", "encrypt", &small, &dir.join("1.enx"));
+    batch.add("same", "encrypt", &small, &dir.join("1.emx"));
     assert_eq!(batch.wait("finished")["code"], "output_in_use");
     for id in ["waiting", "1"] {
         batch.send(json!({"command": "cancel", "id": id}));
@@ -184,11 +184,11 @@ fn batch_cancel_and_stop() {
     }
     // Files can be added while it runs, here with their own key.
     batch.send(
-        json!({"command": "add", "mode": "encrypt", "input": small, "output": dir.join("1.enx"), "key": "test key"}),
+        json!({"command": "add", "mode": "encrypt", "input": small, "output": dir.join("1.emx"), "key": "test key"}),
     );
-    assert_eq!(batch.wait("finished")["id"], json!(dir.join("1.enx")), "the output is the default id");
+    assert_eq!(batch.wait("finished")["id"], json!(dir.join("1.emx")), "the output is the default id");
     assert!(
-        run(&["decrypt", "-i", text(&dir.join("1.enx")), "-o", text(&dir.join("s")), "-k", "test key"])
+        run(&["decrypt", "-i", text(&dir.join("1.emx")), "-o", text(&dir.join("s")), "-k", "test key"])
             .status
             .success()
     );
@@ -200,7 +200,7 @@ fn batch_cancel_and_stop() {
     let (events, code) = batch.end();
     assert_eq!((code, &finished(&events, "2")["code"]), (Some(130), &json!("cancelled")));
     assert_eq!(fs::read(&old).unwrap(), b"finished earlier");
-    assert_eq!(names(&dir), ["1.enx", "2.enx", "big", "s", "small"]);
+    assert_eq!(names(&dir), ["1.emx", "2.emx", "big", "s", "small"]);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -216,7 +216,7 @@ fn batch_through_files() {
         .spawn()
         .unwrap();
     let mut file = fs::File::create(&commands).unwrap();
-    let add = json!({"command": "add", "id": "a", "mode": "encrypt", "input": plain, "output": dir.join("a.enx")});
+    let add = json!({"command": "add", "id": "a", "mode": "encrypt", "input": plain, "output": dir.join("a.emx")});
     let add = format!("{add}\r\n");
     let (start, rest) = add.split_at(20);
     file.write_all(start.as_bytes()).unwrap();
@@ -278,5 +278,87 @@ fn interrupted() {
     if cfg!(any(windows, target_os = "linux")) {
         assert_eq!(names(&dir), ["big", "out", "progress"]);
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each failure has its own exit code, and none touches an older output.
+#[test]
+fn wrong_passwords_and_damage() {
+    let dir = folder("checks");
+    let [plain, enc, out] = ["plain", "enc", "out"].map(|name| dir.join(name));
+    let pem = |kind| format!("{}/../core/tests/fixtures/TEST_ONLY_{kind}.pem", env!("CARGO_MANIFEST_DIR"));
+    let data: Vec<u8> = (0..(3 << 20) + 5).map(|i| ((i * 7) >> 3) as u8).collect();
+    fs::write(&plain, &data).unwrap();
+    fs::write(&out, b"finished earlier").unwrap();
+    let json = |args: &[&str]| {
+        let out = run(&[args, &["--json"]].concat());
+        (out.status.code().unwrap(), serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let encrypt = |more: &[&str]| {
+        let (code, result) =
+            json(&[&["encrypt", "-i", text(&plain), "-o", text(&enc), "-k", "test key"], more].concat());
+        assert!(code == 0 && result.get("verified").is_none(), "{result}");
+        fs::read(&enc).unwrap()
+    };
+    let decrypt = |more: &[&str]| json(&[&["decrypt", "-i", text(&enc), "-o", text(&out)], more].concat());
+    let refused = |more: &[&str], exit: i32, code: &str, block: Option<u64>| {
+        let (status, result) = decrypt(more);
+        assert_eq!((status, &result["code"], result["block"].as_u64()), (exit, &json!(code), block), "{result}");
+        assert_eq!(result["status"], "error");
+        assert_eq!(fs::read(&out).unwrap(), b"finished earlier");
+    };
+
+    let good = encrypt(&[]);
+    assert_eq!(json(&["info", "-i", text(&enc)]).1["format"], 2);
+    refused(&["-k", "TEST key"], 3, "wrong_password", None);
+    refused(&["-k", "TEST key", "--force"], 3, "wrong_password", None);
+    let mut damaged = good.clone();
+    damaged[2_500_000] ^= 1;
+    fs::write(&enc, &damaged).unwrap();
+    refused(&["-k", "test key"], 4, "damaged", Some(3));
+    for len in [good.len() - 1, good.len() - (1 << 20) - 16, 50] {
+        fs::write(&enc, &good[..len]).unwrap();
+        refused(&["-k", "test key"], 4, "damaged", None);
+    }
+    refused(&["-k", "test key", "--format", "3"], 1, "bad_arguments", None);
+
+    // Many at once report the same.
+    let events = dir.join("events");
+    fs::write(&enc, &damaged).unwrap();
+    let mut batch = Batch::start(&["--key", "test key"]);
+    batch.add("damaged", "decrypt", &enc, &out);
+    batch.send(
+        json!({"command": "add", "id": "wrong", "mode": "decrypt", "input": enc, "output": events, "key": "TEST key"}),
+    );
+    batch.send(json!({"command": "add", "id": "forced", "mode": "decrypt", "input": enc, "output": dir.join("forced"), "force": true}));
+    batch.send(json!({"command": "add", "id": "old", "mode": "encrypt", "input": plain, "output": dir.join("old"), "format": 1}));
+    batch.send(json!({"command": "add", "id": "none", "mode": "encrypt", "input": plain, "output": dir.join("none"), "format": 9}));
+    let (all, code) = batch.end();
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        (&finished(&all, "damaged")["code"], &finished(&all, "damaged")["block"]),
+        (&json!("damaged"), &json!(3))
+    );
+    assert_eq!(finished(&all, "wrong")["code"], "wrong_password");
+    let forced = finished(&all, "forced");
+    assert_eq!((&forced["verified"], &forced["damaged_blocks"]), (&json!(false), &json!(1)), "{forced}");
+    assert_eq!(finished(&all, "none")["code"], "bad_arguments");
+    assert_eq!(fs::read(&out).unwrap(), b"finished earlier");
+    assert_eq!(names(&dir), ["enc", "forced", "old", "out", "plain"]);
+
+    encrypt(&["--rsa", &pem("public")]);
+    let other = dir.join("other_private.pem");
+    let bits = 2048; // the quickest that counts
+    fs::write(&other, enigmatrix_core::KeyPair::generate(bits).unwrap().private_pem.as_bytes()).unwrap();
+    refused(&["--rsa", text(&other)], 5, "wrong_rsa_key", None);
+    let (code, result) = decrypt(&["--rsa", &pem("private")]);
+    assert!(code == 0 && result["verified"] == true && fs::read(&out).unwrap() == data, "{result}");
+
+    fs::write(&out, b"finished earlier").unwrap();
+    assert!(encrypt(&["--format", "1"]) == fs::read(dir.join("old")).unwrap());
+    assert_eq!(json(&["info", "-i", text(&enc)]).1["format"], 1);
+    refused(&["-k", "TEST key"], 3, "wrong_password", None);
+    let (code, result) = decrypt(&["-k", "test key"]);
+    assert!(code == 0 && result["verified"] == false && fs::read(&out).unwrap() == data, "{result}");
     fs::remove_dir_all(dir).unwrap();
 }
