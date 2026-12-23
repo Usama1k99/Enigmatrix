@@ -172,7 +172,8 @@ def matrix_to_bytes(matrix):
 
 def truncate_block(block, original_size):
     """Trims a block back to its original size using LCS from the header."""
-    return block[:original_size]
+    # 0 means the last block is full: the file is an exact multiple of 1MB.
+    return block[:original_size] if original_size else block
 
 def pad_block(block):
     """Pads a block to ensure it is exactly 1MB by adding null bytes (0x00)."""

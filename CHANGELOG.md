@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.8.0] - 2026-12-23
+
+### Fixed
+
+* **Data Loss When Decrypting Some Files**
+  Files whose size is an exact multiple of 1 MiB (1,048,576 bytes) lost their last 1 MiB when decrypted. Encrypted files were always complete, so decrypting them again with this version gives the whole file. The file format is unchanged.
+
+---
 ## [2.7.0] - 2026-02-01
 
 ### Fixed
