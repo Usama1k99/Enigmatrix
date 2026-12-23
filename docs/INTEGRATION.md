@@ -63,54 +63,8 @@ private_pem, public_pem = enigmatrix.generate_keypair()
 
 ### Enveil
 
-Enveil calls `encrypt_file` and `decrypt_file` in `core/encryptor.py`. Replace that whole file with:
-
-```python
-"""Enigmatrix engine: a thin adapter over the native ``enigmatrix`` module."""
-import enigmatrix
-
-
-def _emit(signals, name, *args):
-    signal = getattr(signals, name, None)
-    if signal is not None:
-        try:
-            signal.emit(*args)
-        except Exception:
-            pass
-
-
-def _pem(rsa_key):
-    """PEM text from a PyCryptodome key object, PEM text or bytes, or None."""
-    return rsa_key.export_key() if hasattr(rsa_key, "export_key") else rsa_key
-
-
-def _progress(signals):
-    if signals is None:
-        return None
-
-    def report(done, total):
-        percent = done * 100 // total
-        if done == total:
-            _emit(signals, "time2")
-        _emit(signals, "progress", percent)
-        _emit(signals, "progress_update", percent)
-        _emit(signals, "block_progress", done, total)
-        _emit(signals, "nblock_update", done, total)
-        _emit(signals, "terminal_progress", done, total)
-    return report
-
-
-def encrypt_file(input_path, output_path, raw_key, public_key=None, cores=None, signals=None):
-    _emit(signals, "time1")
-    enigmatrix.encrypt_file(input_path, output_path, raw_key, _pem(public_key), cores or 0, _progress(signals))
-    return output_path
-
-
-def decrypt_file(input_path, output_path, raw_key=None, private_key=None, cores=None, signals=None):
-    _emit(signals, "time1")
-    enigmatrix.decrypt_file(input_path, output_path, raw_key, _pem(private_key), cores or 0, _progress(signals))
-    return output_path
-```
+Enveil's `core/encryptor.py` is a thin adapter over this module: it passes on RSA keys and progress. Its
+`requirements.txt` installs the Windows wheel from the releases.
 
 ## Browsers
 
@@ -136,9 +90,8 @@ const [privateKey, publicKey] = wasm_bindgen.generateKeypair(4096);
 
 ### Encryptify
 
-In `static/js/worker.js`, these calls replace the Python in `ENIGMATRIX_ENCRYPT`, `ENIGMATRIX_DECRYPT` and
-`RSA_GENERATE`. The progress callback takes the same arguments as `pythonProgressCallback`. Text and image tools still
-use Pyodide, so load it only when one of those is opened. File encryption is then ready at once.
+Encryptify keeps its own JavaScript engine. It writes the same files and was faster than this module in our test
+(100 and 38 MB/s per worker). The module would also need a looser content security policy.
 
 ## Command line
 
@@ -152,10 +105,5 @@ With `--json`, the result is one line, such as `{"status":"ok","output":"a.enx"}
 
 ### mpv player
 
-`enigmatrix-cli` takes the same arguments as `u92_decrypt.py`, writes the same progress file and prints the same JSON.
-In `scripts/U92-enigmatrix.lua`:
-
-1. Where `PYTHON_EXE` and `BRIDGE_SCRIPT` are set, point `BRIDGE_SCRIPT` to `enigmatrix-cli.exe`.
-2. In each `proc_args`, remove the `PYTHON_EXE,` line, so that the program runs directly.
-3. Remove `not PYTHON_EXE or` from the checks before them.
-4. Look for `enigmatrix-cli.exe` instead of `u92_decrypt.py` when finding the folder.
+`scripts/U92-enigmatrix.lua` runs `enigmatrix-cli.exe` from the mpv folder and offers to download it from the releases if
+it's missing. To move to a newer version, change `ENGINE_URL` and `ENGINE_SHA256` there together.
