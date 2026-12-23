@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [4.1.0] - 2026-12-24
+
+Faster on newer processors, and more files at a time in the app. The file format is unchanged.
+
+### Changed
+
+* **Faster on processors with AVX-512**, such as Ryzen 7000 and 9000: files in memory take about 20% less time, and 40% less CPU time. The program checks the processor itself, and nothing changes on others.
+* **The app works on as many files at a time as it may use cores**, instead of always 4. The number is shown before a run in the terminal. `prefer --cores` changes both.
+
 ## [4.0.0] - 2026-12-23
 
 **A new file format: safer, faster, and without padding.** Older files still decrypt. Older versions can't open the new

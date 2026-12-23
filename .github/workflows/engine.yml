@@ -2,7 +2,7 @@ name: Engine
 
 on:
   push:
-    paths: ["crates/core/**", "crates/cli/**", "Cargo.lock", ".github/workflows/engine.yml"]
+    paths: ["crates/core/**", "crates/cli/**", "Cargo.lock", ".cargo/**", ".github/workflows/engine.yml"]
 
 permissions:
   contents: read
@@ -11,9 +11,17 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # Later versions of Ubuntu can't run on the older processors emulated below.
+        os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release -p enigmatrix-core -p enigmatrix-cli
+      # The same files on processors with AVX2 and with neither, whatever this machine has.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy qemu-user
+          for cpu in Haswell Nehalem; do
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="qemu-x86_64 -cpu $cpu" cargo test --release -p enigmatrix-core --lib format_
+          done
