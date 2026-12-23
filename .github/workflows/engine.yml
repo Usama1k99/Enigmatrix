@@ -1,0 +1,14 @@
+name: Engine
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["crates/core/**", "crates/cli/**", ".github/workflows/engine.yml"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo run --release -p enigmatrix-core --example io_probe
