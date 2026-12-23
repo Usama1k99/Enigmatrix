@@ -90,9 +90,11 @@ const [privateKey, publicKey] = wasm_bindgen.generateKeypair(4096);
 
 ### Encryptify
 
-Encryptify uses its own JavaScript engine, which writes the same files. In our test, this module was about 2.6 times
-faster (100 against 38 MB/s per worker). A page with a content security policy needs `'wasm-unsafe-eval'` in
-`script-src` to run WebAssembly.
+Encryptify has its own small WebAssembly build of `enigmatrix-core` in its `wasm` folder. It only transforms blocks, so it
+adds about 36 KB (compressed). Headers and RSA stay in JavaScript, and so does a fallback for older browsers. To move to a
+newer version, change the `tag` in `wasm/Cargo.toml`, run `cargo update` there and then `wasm/build.sh`.
+
+A page with a content security policy needs `'wasm-unsafe-eval'` in `script-src` to run WebAssembly.
 
 ## Command line
 
