@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::jobs::{End, Job, Reporter, Wake};
 use crate::paths;
 use crate::platform;
-use crate::services::{self, Field, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
+use crate::services::{self, Field, How, Op, Plan, Problem, RsaKey, readable_size, suggest_output};
 use crate::settings::{Settings, UiMode, WindowMode};
 use crate::terminal::history::History;
 use crate::terminal::prompt::Prompt;
@@ -503,7 +503,7 @@ impl App {
             (_, input) => input.map(|i| suggest_output(i, op)),
         };
         let rsa = self.rsa_file.as_deref();
-        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa, false) {
+        match Plan::new(&self.settings, op, input, output.as_deref(), &self.panel.key, rsa, How::default()) {
             Ok(plan) => {
                 self.panel.plan = Some(plan);
                 // It would cover the buttons.

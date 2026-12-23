@@ -62,7 +62,7 @@ queue.run(&|id, event| {
 
 To play or stream an encrypted file without decrypting all of it, use `FileCipher::decrypt` with the
 file's `Info`. Any block can be checked and decrypted on its own with `process`: block `i` starts at `offset(i)` in the file
-and takes `stored_block()` bytes there.
+and takes `stored_len(i)` bytes there. It has `plain_len(i)` bytes of the original, from `i * block_size()`.
 
 ## Python
 
@@ -82,7 +82,7 @@ def progress(done, total):       # runs on the calling thread; raise here to can
 
 enigmatrix.encrypt_file("a.mp4", "a.emx", "my key", threads=4, progress=progress)
 enigmatrix.decrypt_file("a.emx", "b.mp4", "my key")    # True if the result is known to be right
-enigmatrix.encrypt_file("a.mp4", "a.emx", "my key", public_pem=open("me_public.pem").read())
+enigmatrix.encrypt_file("a.mp4", "a.emx", public_pem=open("me_public.pem").read())
 enigmatrix.decrypt_file("a.emx", "b.mp4", private_pem=open("me_private.pem").read())
 
 data = enigmatrix.encrypt_bytes(b"...", "my key")
@@ -97,7 +97,8 @@ except enigmatrix.Damaged:
     enigmatrix.decrypt_file("a.emx", "b.mp4", "my key", force=True)    # save what's left
 ```
 
-`encrypt_file` and `encrypt_bytes` take `format=1` for the old format.
+`encrypt_file` and `encrypt_bytes` take `format=1` for the old format. That needs a key also with `public_pem`, and stores it
+in the file.
 
 ### Enveil
 
@@ -121,7 +122,8 @@ importScripts("pkg/enigmatrix_wasm.js");
 await wasm_bindgen("pkg/enigmatrix_wasm_bg.wasm");
 
 const progress = (percent, block, blocks) => postMessage({ percent });
-const encrypted = wasm_bindgen.encrypt(bytes, "my key", publicPem ?? null, progress);
+const encrypted = wasm_bindgen.encrypt(bytes, "my key", null, progress);
+const forSomeone = wasm_bindgen.encrypt(bytes, "", publicPem, progress); // needs no key
 const plain = wasm_bindgen.decrypt(encrypted, "my key", privatePem ?? null, progress);
 const [privateKey, publicKey] = wasm_bindgen.generateKeypair(4096);
 ```
@@ -144,7 +146,7 @@ A page with a content security policy needs `'wasm-unsafe-eval'` in `script-src`
 enigmatrix-cli encrypt -i a.mp4 -o a.emx --rsa me_public.pem --json
 ```
 
-Give the key in the `ENIGMATRIX_KEY` environment variable rather than with `--key`: other programs can see arguments.
+With `--rsa`, no key is needed: only the private RSA key opens the file. Otherwise, give the key in the `ENIGMATRIX_KEY` environment variable rather than with `--key`: other programs can see arguments.
 With `--json`, the result is one line:
 
 ```json
@@ -173,7 +175,8 @@ like a wrong password. The one wrong password they miss is for files whose size 
 less (about 1 in 65,000).
 
 `--force` decrypts a damaged file as far as possible. The result is `ok` with `"verified":false`, and `damaged_blocks` says
-how many blocks of 1 MiB are wrong or missing. `--format 1` encrypts into the old format, and `info` tells the format of a file.
+how many blocks are wrong or missing. `--format 1` encrypts into the old format. `info` tells the `format` and `block_size`
+of a file.
 
 The output appears only once it's complete. If the program is stopped or fails, it removes what it wrote, and an
 older file with that name stays as it was. On Windows and Linux the system does this even if the program is killed.

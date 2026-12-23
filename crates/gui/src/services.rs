@@ -53,6 +53,14 @@ impl Op {
     }
 }
 
+/// What only the terminal can choose.
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    pub format: core::Format,
+    /// Save what's left of a damaged file.
+    pub force: bool,
+}
+
 pub struct Plan {
     pub op: Op,
     pub input: PathBuf,
@@ -61,7 +69,6 @@ pub struct Plan {
     pub key: Option<Zeroizing<String>>,
     pub rsa: Option<PathBuf>,
     pub format: core::Format,
-    /// Save what's left of a damaged file.
     pub force: bool,
     pub cores: usize,
     pub size: u64,
@@ -77,8 +84,9 @@ impl Plan {
         output: Option<&Path>,
         key: &str,
         rsa: Option<&str>,
-        force: bool,
+        how: How,
     ) -> Result<Self, Problem> {
+        let How { format, force } = how;
         let input = input.ok_or_else(|| Problem::new(Field::File, "Choose a file first"))?;
         if !input.is_file() {
             return Err(Problem::new(Field::File, format!("No such file: \"{}\"", input.display())));
@@ -114,14 +122,17 @@ impl Plan {
             })?;
             (None, Some(rsa_path(settings, rsa, op)?))
         } else {
-            check_key(key)?;
+            // With RSA, format 2 uses a random key.
+            if op == Op::Decrypt || rsa.is_none() || format == core::Format::V1 {
+                check_key(key)?;
+            }
             let rsa = rsa.filter(|_| op == Op::Encrypt).map(|rsa| rsa_path(settings, rsa, op)).transpose()?;
             (Some(Zeroizing::new(key.to_owned())), rsa)
         };
         let size = input.metadata().map_err(|e| Problem::new(Field::File, e.to_string()))?.len();
         let cores = settings.cores();
         let seconds = settings.benchmark(cores).map(|bm| size as f64 / (100 << 20) as f64 * bm * 1.25);
-        let (input, output, format) = (input.into(), output.into(), core::Format::default());
+        let (input, output) = (input.into(), output.into());
         Ok(Plan { op, input, output, key, rsa, format, force, cores, size, seconds })
     }
 
@@ -147,10 +158,7 @@ impl Plan {
         let pem = pem.map(Zeroizing::new);
         let outcome = self.work(pem, job).map_err(|e| explain(&e, self.force))?;
         if outcome.damaged_blocks > 0 {
-            job.note(format!(
-                "{} damaged or missing blocks (1 MiB each) are wrong in the result.",
-                outcome.damaged_blocks
-            ));
+            job.note(format!("{} damaged or missing blocks are wrong in the result.", outcome.damaged_blocks));
         } else if self.op == Op::Decrypt && !outcome.verified {
             job.note("This file has no reliable check. Make sure that the result is right.".into());
         }

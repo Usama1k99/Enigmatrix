@@ -500,6 +500,9 @@ impl Queue {
     /// Take the next batch of blocks through.
     fn blocks(&self, mut state: MutexGuard<'_, State>, id: Id, first: u64, listener: Listener<'_>) {
         let job = state.file(id).job.clone();
+        if !state.any_matrix() {
+            state.workspaces.clear(); // the others hardly need any
+        }
         let workspace = state.workspaces.pop();
         drop(state);
 
@@ -663,9 +666,12 @@ impl Queue {
 }
 
 impl State {
+    fn any_matrix(&self) -> bool {
+        self.active.iter().any(|file| file.job.cipher.header().format() == Format::V1)
+    }
+
     fn share<'p>(&self, plan: &'p Plan) -> &'p Share {
-        let matrix = self.active.iter().any(|file| file.job.cipher.header().format() == Format::V1);
-        if matrix { &plan.matrix } else { &plan.stream }
+        if self.any_matrix() { &plan.matrix } else { &plan.stream }
     }
 
     fn thread_limit(&self, plan: &Plan) -> usize {
@@ -914,10 +920,13 @@ mod tests {
     fn memory_limits() {
         for megabytes in 1..200 {
             let plan = Plan::new(&Limits { memory: megabytes << 20, ..Limits::default() });
-            assert!(plan.threads > 0);
+            assert!(plan.matrix.threads > 0);
             // The three blocks are the least that works.
-            let used = plan.threads * plan.lanes + plan.buffers + (plan.passwords - 1) * 19;
-            assert!(used <= megabytes.saturating_sub(23).max(3), "{megabytes} MB");
+            assert!(plan.stream.threads > 0);
+            let left = (megabytes << 20usize).saturating_sub(BASE_MEMORY + (plan.passwords - 1) * (19 << 20));
+            let matrix = plan.matrix.threads * plan.lanes + plan.matrix.buffers;
+            assert!(matrix * BLOCK_SIZE <= left.max(3 * BLOCK_SIZE), "{megabytes} MB");
+            assert!(plan.stream.buffers * V2_BLOCK <= left, "{megabytes} MB");
         }
     }
 
@@ -971,7 +980,7 @@ mod tests {
     fn wrong_passwords_and_damage() {
         let dir = folder("damage");
         let [plain, enc, bad, out] = ["plain", "enc", "bad", "out"].map(|name| dir.join(name));
-        let data: Vec<u8> = (0..20 * BLOCK_SIZE + 77).map(|i| ((i * 7) >> 3) as u8).collect();
+        let data: Vec<u8> = (0..20 * V2_BLOCK + 77).map(|i| ((i * 7) >> 3) as u8).collect();
         fs::write(&plain, &data).unwrap();
         fs::write(&out, b"finished earlier").unwrap();
         let encrypt = |format| {
@@ -981,7 +990,7 @@ mod tests {
             queue.run(&|_, _| ControlFlow::Continue(()));
             fs::read(&enc).unwrap()
         };
-        let stored = BLOCK_SIZE + 16;
+        let stored = V2_BLOCK + 16;
         for ordered in [true, false] {
             let good = encrypt(Format::V2);
             let decrypt = |key: &[u8], force| decrypt(ordered, &bad, &out, key, force);
@@ -991,10 +1000,10 @@ mod tests {
             }
 
             let mut changed = good.clone();
-            changed[85 + 13 * stored + 1000] ^= 1;
+            changed[96 + 13 * stored + 1000] ^= 1;
             fs::write(&bad, &changed).unwrap();
             assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: Some(14) })));
-            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
+            fs::write(&bad, &good[..96 + 18 * stored + 500]).unwrap();
             assert!(matches!(decrypt(b"test key", false), Err(Error::Damaged { block: None })));
             assert_eq!(fs::read(&out).unwrap(), b"finished earlier");
 
@@ -1003,12 +1012,14 @@ mod tests {
             assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 1 });
             let saved = fs::read(&out).unwrap();
             assert_eq!((saved.len(), saved.iter().zip(&data).filter(|(a, b)| a != b).count()), (data.len(), 1));
-            fs::write(&bad, &good[..good.len() - stored - 500]).unwrap();
-            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 2 });
+            fs::write(&bad, &good[..96 + 18 * stored + 500]).unwrap();
+            assert_eq!(decrypt(b"test key", true).unwrap(), Outcome { verified: false, damaged_blocks: 3 });
             let saved = fs::read(&out).unwrap();
-            assert!(saved.len() == 20 * BLOCK_SIZE && saved[..19 * BLOCK_SIZE] == data[..19 * BLOCK_SIZE]);
+            // What is there of the block that was cut is right too.
+            let left = 18 * V2_BLOCK + 500;
+            assert!(saved.len() == left && saved == data[..left]);
             // Damage in the header: to the size, to the key check, and to the checksum.
-            for at in [6, 12, 50, 80] {
+            for at in [9, 13, 60, 80, 90] {
                 let mut changed = good.clone();
                 changed[at] ^= 0x40;
                 fs::write(&bad, &changed).unwrap();

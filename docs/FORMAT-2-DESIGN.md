@@ -1,56 +1,29 @@
 # File format 2: design
 
-**Status: implemented on the `core-engine` branch, not released yet.** The exact format is in section 9 of
-[Encryption Algorithm](../Encryption%20Algorithm.md). [What changed](#what-changed-while-building-it) while building it
-is at the end.
+**Status: implemented on the `core-engine` branch, not released yet.** The exact format is in
+[Encryption Algorithm](../Encryption%20Algorithm.md), and [a simpler explanation](../Encryption%20Algorithm%20Explained.md)
+is next to it. This is about the decisions. [What changed](#what-changed-since-the-first-design) since the first design is at the end.
 
 ## The problem
 
 Format 1 has no check of any kind. A wrong password, a flipped bit and a cut-off
-copy all decrypt "successfully" into garbage. Format 2 makes the engine notice each of
-these, before it writes a single wrong byte.
+copy all decrypt "successfully" into garbage. Files with the same password share their subkeys, passwords can be guessed
+fast, and a 1-byte file becomes 1 MiB. Format 2 fixes all of these.
 
-## Layout
+## Decisions
 
-Integers are little-endian.
-
-| Part | Bytes | Content |
+| Part | Choice | Why |
 |---|---|---|
-| Magic | 4 | `02 45 4E 58` (2, then "ENX") |
-| Flags | 1 | bit 0: the password is stored RSA-encrypted; other bits must be 0 |
-| Plain size | 8 | exact size of the original file |
-| Salt | 16 | random; files encrypted in one batch share it |
-| Nonce | 16 | random, new for every file |
-| RSA part | 2 + n | length and RSA-encrypted password; only if bit 0 is set |
-| Key check | 16 | tells a wrong password from a right one |
-| Header tag | 16 | proves that everything above is unchanged |
-| Checksum | 8 | shows accidental damage to the header without the password |
-| Blocks | (1 MiB + 16) each | an encrypted block as today, then its 16-byte tag |
+| Cipher | ChaCha20 | Published and studied since 2008. As fast on phones and in browsers as their processors allow, without special instructions |
+| | not AES-256-CTR | Faster on processors with AES instructions (5,000 against 2,150 MB/s per thread here), but very slow in browsers and without those |
+| | not the matrix cipher | It needs full blocks of 1 MiB, is slower, and nobody can say how strong it is. It stays for format 1 |
+| Tags | Keyed BLAKE3, 16 bytes | 6,000 MB/s per thread here, and already needed for the keys |
+| Password | Argon2id, 19 MiB, 2 passes | What OWASP recommends. The header holds both numbers, so that they can go up later without a new format |
+| RSA | Wraps a random key | The password isn't given away, and can't be guessed. OAEP uses SHA-256 now |
+| Block size | 1 MiB | Measured from 64 KiB to 4 MiB. The header holds it, so that it can change too |
+| Padding | None | The tags find wrong passwords and damage, so nothing has to be filled up |
 
-It adds 76 bytes per file and 16 bytes per MiB (0.0015%).
-
-## Keys
-
-1. `master = Argon2id(password, salt, 19 MiB, 2 passes)`, 32 bytes. This makes guessing
-   passwords slow. It takes about 17 ms per file here.
-2. BLAKE3 in key-derivation mode makes four separate values from `master` and the nonce: the cipher
-   key, the tag key, the header key and the key check.
-3. The cipher itself does not change. It gets the derived cipher key where it gets the
-   password today, so all the speed work stays valid.
-
-Because of the nonce, two files with the same password no longer share a key stream.
-In format 1 they do, which lets someone who has both files learn things about their contents.
-
-## Checks
-
-- **Block tag:** keyed BLAKE3 over the block number and the encrypted block. The tag key
-  is unique to the file, so blocks can't be changed, reordered or swapped between files.
-- **Header tag:** keyed BLAKE3 over the header. The plain size is part of it, so a
-  shortened or extended file is noticed at once from its size.
-- A block is checked **before** it is decrypted.
-
-BLAKE3 runs at 4,000 to 7,500 MB/s per thread on the test machine, against about 1,000
-MB/s for the cipher. Measured, checking costs about 20 to 30% more CPU time.
+It adds 96 bytes per file and 16 bytes per MiB (0.0015%).
 
 ## What the caller sees
 
@@ -97,9 +70,12 @@ have to open in an app that isn't updated yet. The Encryptify website, the mpv s
 Enveil each carry their own copy of the engine, so each needs the new version before it
 can open format 2 files.
 
-## What changed while building it
+## What changed since the first design
 
-- **A nonce next to the salt.** Making a key from a password takes 17 ms. With a salt per file, encrypting 200 small files
+- **ChaCha20 instead of the matrix cipher.** The first design kept the cipher, to change as little as possible. As old
+  versions can't open the new files anyway, that gained nothing.
+- **No padding**, a random key for RSA files, and the cost of Argon2id and the block size in the header.
+- **A nonce next to the salt.** Making a key from a password takes about 17 ms. With a salt per file, encrypting 200 small files
   would spend more time on that than on the files. Files encrypted together now share the salt and its result, and the
   nonce still gives each its own keys.
 - **A checksum of the header.** Without it, a damaged salt looks exactly like a wrong password. Now a damaged header

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ---
 ## [Unreleased]
 
-**A new file format that notices wrong passwords and damage.** Older files still decrypt. Older versions can't open the new
+**A new file format: safer, faster, and without padding.** Older files still decrypt. Older versions can't open the new
 ones, and say so; use `--format 1` for files that they have to open.
 
 ### Added
@@ -26,11 +26,15 @@ ones, and say so; use `--format 1` for files that they have to open.
 ### Changed
 
 * **Encrypted files are named `.emx`** instead of `.enx`. Files named `.enx` still open, as the name makes no difference.
-* **Guessing passwords is much slower**: each try takes about 17 ms and 19 MB of memory. So does opening a file.
-* Files with the same password no longer share their subkeys.
-* Encrypting and decrypting take about 20 to 30% more CPU time, for the checks.
+* **ChaCha20 replaces the home-made cipher**, which is only used for the old format now. [Encryption Algorithm Explained](Encryption%20Algorithm%20Explained.md) tells why.
+* **Faster**: one thread takes about 20% less time than 3.2.0, and several threads use a third less CPU time. In browsers it's three times as fast.
+* **No padding.** Files grow by about 100 bytes and 16 bytes per MiB, instead of up to 1 MiB.
+* **Guessing passwords is much slower**: each try takes about 17 ms and 19 MB of memory. So does opening a file. Many small files that weren't encrypted in one batch take longer to open because of this.
+* Files with the same password no longer have anything in common.
+* **RSA files no longer hold your password**, but a random key. Encrypting with an RSA key needs no password any more.
 * `--max-memory` can't go below about 24 MB.
 * Rust library: `decrypt_file` returns an `Outcome`, and `FileCipher` replaces `frame`, `unframe` and `Secret::cipher`.
+* `info --json` also gives the `format` and `block_size`.
 
 ## [3.2.0] - 2026-12-23
 

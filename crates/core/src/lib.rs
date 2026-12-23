@@ -1,4 +1,4 @@
-//! The Enigmatrix cipher.
+//! The Enigmatrix engine: file encryption.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -48,7 +48,7 @@ pub const BLOCK_SIZE: usize = MATRIX_SIZE * MATRIX_SIZE;
 /// Shortest key the apps accept, in characters. The engine itself takes any key.
 pub const MIN_KEY_LEN: usize = 4;
 
-/// The same for new files of format 2, whose header says it.
+/// Bytes per block in new files of format 2. The header of a file tells its own.
 const V2_BLOCK: usize = 1 << 20;
 
 const MATRIX_SIZE: usize = 1024;

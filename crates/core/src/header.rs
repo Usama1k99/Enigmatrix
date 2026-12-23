@@ -101,6 +101,7 @@ impl V2 {
     /// `tag` makes the tag of what comes before it.
     pub(crate) fn new(
         plain_size: u64,
+        block_size: usize,
         nonce: [u8; 16],
         hardening: Hardening,
         wrapped_key: Option<&[u8]>,
@@ -111,7 +112,7 @@ impl V2 {
         let mut raw = MAGIC.to_vec();
         raw.extend((len as u16).to_le_bytes());
         raw.push(if wrapped_key.is_some() { HAS_WRAPPED_KEY } else { 0 });
-        raw.push(V2_BLOCK.ilog2() as u8);
+        raw.push(block_size.ilog2() as u8);
         raw.extend(plain_size.to_le_bytes());
         raw.extend(nonce);
         match wrapped_key {
@@ -125,7 +126,7 @@ impl V2 {
         raw.extend(key_check);
         raw.extend(tag(&raw));
         raw.extend(checksum(&raw));
-        V2 { plain_size, block_size: V2_BLOCK, nonce, hardening, raw }
+        V2 { plain_size, block_size, nonce, hardening, raw }
     }
 
     /// Take a header apart. None if it has anything this version doesn't know.

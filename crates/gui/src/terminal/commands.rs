@@ -12,7 +12,7 @@ use super::screen::Style::{self, Amber, Dim, Head, Muted, Path as PathStyle, Pla
 use crate::app::{App, WindowRequest};
 use crate::paths;
 use crate::platform;
-use crate::services::{Op, Plan, check_pair_name, find_key};
+use crate::services::{How, Op, Plan, check_pair_name, find_key};
 use crate::settings::{UiMode, WindowMode, cpu_count};
 
 pub const BANNER: &str = include_str!("../../assets/banner.txt");
@@ -70,20 +70,16 @@ pub static COMMANDS: &[Command] = &[
             path_arg("output", "Where to save the encrypted file"),
             Arg {
                 name: "key",
-                required: true,
                 flag: true,
                 secret: true,
-                help: "Your key (kept out of history)",
+                help: "Your key (kept out of history). Not needed with --rsa",
                 ..Arg::DEFAULT
             },
             Arg { required: false, ..path_arg("rsa", "Public RSA key in your RSA folder (optional)") },
         ],
         flags: ENCRYPT_FLAGS,
         details: "Paths are relative to the current folder (see cwd and cd).",
-        examples: &[
-            "encrypt report.pdf report.pdf.emx \"my key\"",
-            "encrypt --input a.zip --output a.emx --key s3cret --rsa work_public.pem",
-        ],
+        examples: &["encrypt report.pdf report.pdf.emx \"my key\"", "encrypt a.zip a.emx --rsa work_public.pem"],
         run: |app, a| crypto(app, Op::Encrypt, a),
         ..Command::DEFAULT
     },
@@ -587,10 +583,9 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     let selected = app.rsa_file.clone().filter(|_| op == Op::Decrypt);
     let rsa = a.text("rsa").map(str::to_owned).or(selected);
     let key = a.text("key").unwrap_or_default();
-    let mut plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref(), a.on("force"))?;
-    if a.text("format") == Some("1") {
-        plan.format = Format::V1;
-    }
+    let format = if a.text("format") == Some("1") { Format::V1 } else { Format::V2 };
+    let how = How { format, force: a.on("force") };
+    let plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref(), how)?;
     if a.on("yes") {
         run_plan(app, plan);
         return Ok(());

@@ -111,7 +111,10 @@ fn rsa_round_trip_and_errors() {
     assert!(matches!(decrypt_bytes(enc, Secret::PrivateKey(&other), 1), Err(Error::WrongPrivateKey)));
 
     let long = [b'x'; 215]; // a 2048-bit key fits 214 bytes
-    assert!(matches!(encrypt_bytes(vec![], &long, Some(&public), 1), Err(Error::KeyTooLongForRsa { max: 214 })));
+    assert!(matches!(
+        encrypt_bytes_as(Format::V1, vec![], &long, Some(&public), 1),
+        Err(Error::KeyTooLongForRsa { max: 214 })
+    ));
     assert!(PublicKey::from_pem(&pair.private_pem).is_err());
 }
 

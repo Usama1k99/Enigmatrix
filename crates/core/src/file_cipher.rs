@@ -4,16 +4,18 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use getrandom::SysRng;
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
+use getrandom::SysRng;
 use getrandom::rand_core::TryRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::block::Scratch;
 use crate::cipher::{Unlock, thread_count};
 use crate::header::{Hardening, TAG, V2};
-use crate::{BLOCK_SIZE, Cipher, Direction, Error, Format, Header, Info, PublicKey, Result, Secret, Workspace};
+use crate::{
+    BLOCK_SIZE, Cipher, Direction, Error, Format, Header, Info, PublicKey, Result, Secret, V2_BLOCK, Workspace,
+};
 
 /// Memory that turning a password into a key takes, in KiB.
 pub(crate) const HARDENING_KIB: u32 = 19 * 1024;
@@ -79,6 +81,7 @@ impl Keyring {
     }
 
     /// Give memory back, as no other files are expected.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn last_file(&self) {
         let mut state = self.lock();
         state.keep_spare = false;
@@ -233,7 +236,13 @@ impl FileCipher {
         if format == Format::V1 {
             let header = Header::v1(plain_size, rsa.map(|rsa| rsa.wrap(key)).transpose()?);
             let engine = matrix(key, lanes);
-            return Ok(Self::new(Direction::Encrypt, engine, header, plain_size, plain_size.div_ceil(BLOCK_SIZE as u64)));
+            return Ok(Self::new(
+                Direction::Encrypt,
+                engine,
+                header,
+                plain_size,
+                plain_size.div_ceil(BLOCK_SIZE as u64),
+            ));
         }
         let hardening = keyring.hardening();
         let (master, wrapped) = match rsa {
@@ -244,11 +253,12 @@ impl FileCipher {
                 (master, Some(wrapped))
             }
         };
-        Ok(Self::encrypt_v2(plain_size, &master, *random()?, hardening, wrapped))
+        Ok(Self::encrypt_v2(plain_size, V2_BLOCK, &master, *random()?, hardening, wrapped))
     }
 
     fn encrypt_v2(
         plain_size: u64,
+        block_size: usize,
         master: &Key,
         nonce: [u8; 16],
         hardening: Hardening,
@@ -256,7 +266,7 @@ impl FileCipher {
     ) -> Self {
         let keys = FileKeys::new(master, &nonce);
         let tag = |content: &[u8]| keys.header_tag(content);
-        let v2 = V2::new(plain_size, nonce, hardening, wrapped_key.as_deref(), keys.check, tag);
+        let v2 = V2::new(plain_size, block_size, nonce, hardening, wrapped_key.as_deref(), keys.check, tag);
         let blocks = plain_size.div_ceil(v2.block_size as u64);
         let header = Header { wrapped_key, last_block: 0, v2: Some(v2) };
         Self::new(Direction::Encrypt, Engine::Stream(keys.stream), header, plain_size, blocks)
@@ -509,44 +519,59 @@ mod tests {
     use super::*;
     use crate::{PrivateKey, decrypt_bytes};
 
+    const HEADER: usize = 96;
+    const STORED: usize = V2_BLOCK + TAG;
+
     fn sample(len: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 31) >> 7) as u8).collect()
     }
 
-    /// A file as this version writes it, but for the random parts.
-    fn fixed(data: Vec<u8>, wrapped_key: Option<Vec<u8>>) -> Vec<u8> {
+    /// A file as this version writes it, but for the random parts and the block size.
+    fn fixed(data: &[u8], block_size: usize) -> Vec<u8> {
         let keyring = Keyring { salt: *b"0123456789abcdef", ..Keyring::single().unwrap() };
+        let hardening = keyring.hardening();
+        let master = keyring.harden(b"key 2", &hardening);
         let size = data.len() as u64;
-        let file =
-            FileCipher::encrypt_as(size, b"key 2", wrapped_key, Format::V2, &keyring, *b"fedcba9876543210", None);
-        let file = file.unwrap();
-        let mut data = file.frame(data);
-        file.process_parallel(&mut data[file.header.len()..], 0).unwrap();
-        data
+        let file = FileCipher::encrypt_v2(size, block_size, &master, *b"fedcba9876543210", hardening, None);
+        encrypted(&file, data)
     }
 
-    /// Files must open in every later version, so this may never change.
-    #[test]
-    fn format_2_stays_the_same() {
-        for (len, expected) in include_str!("../tests/fixtures/format2.txt").lines().map(|l| l.split_once(' ').unwrap())
-        {
-            let file = fixed(sample(len.parse().unwrap()), None);
-            assert_eq!(blake3::hash(&file).to_hex().as_str(), expected, "{len} bytes");
-        }
+    fn encrypted(file: &FileCipher, data: &[u8]) -> Vec<u8> {
+        let mut data = file.frame(data.to_vec());
+        file.process_parallel(&mut data[file.header.len()..], 0).unwrap();
+        data
     }
 
     fn open(file: Vec<u8>) -> Result<Vec<u8>> {
         decrypt_bytes(file, Secret::Key(b"key 2"), 0)
     }
 
+    fn fix_checksum(file: &mut [u8], header: usize) {
+        let sum = *blake3::hash(&file[..header - 8]).as_bytes();
+        file[header - 8..header].copy_from_slice(&sum[..8]);
+    }
+
+    /// Files must open in every later version, so this may never change. The hashes come
+    /// from a separate implementation in Python.
+    #[test]
+    fn format_2_stays_the_same() {
+        for line in include_str!("../tests/fixtures/format2.txt").lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            let (block_size, plain) = (fields[0].parse().unwrap(), sample(fields[1].parse().unwrap()));
+            let file = fixed(&plain, block_size);
+            assert_eq!(blake3::hash(&file).to_hex().as_str(), fields[2], "{line}");
+            assert!(open(file).unwrap() == plain, "{line}");
+        }
+    }
+
     #[test]
     fn every_change_is_noticed() {
-        let (plain, header) = (sample(2 * BLOCK_SIZE + 5), 85);
-        let good = fixed(plain.clone(), None);
+        let plain = sample(2 * V2_BLOCK + 5);
+        let good = fixed(&plain, V2_BLOCK);
         assert!(open(good.clone()).unwrap() == plain);
         assert!(matches!(decrypt_bytes(good.clone(), Secret::Key(b"key 3"), 0), Err(Error::WrongPassword)));
 
-        for at in 0..header {
+        for at in 0..HEADER {
             for bit in [1, 128] {
                 let mut bad = good.clone();
                 bad[at] ^= bit;
@@ -559,58 +584,80 @@ mod tests {
                 }
             }
         }
-        let stored = BLOCK_SIZE + TAG;
-        for (at, block) in [(0, 1), (stored - 1, 1), (stored, 2), (2 * stored + 99, 3), (3 * stored - 17, 3)] {
+        let end = good.len() - HEADER;
+        for (at, block) in [(0, 1), (STORED - 1, 1), (STORED, 2), (2 * STORED, 3), (end - TAG - 1, 3), (end - 1, 3)] {
             let mut bad = good.clone();
-            bad[header + at] ^= 1;
+            bad[HEADER + at] ^= 1;
             assert!(matches!(open(bad), Err(Error::Damaged { block: Some(b) }) if b == block), "byte {at}");
         }
-        for len in [4, 40, header - 1, header, header + 1, header + stored, good.len() - 1] {
+        for len in [4, 5, 40, HEADER - 1, HEADER, HEADER + 1, HEADER + STORED, good.len() - 1] {
             assert!(matches!(open(good[..len].to_vec()), Err(Error::Damaged { block: None })), "cut to {len}");
         }
-        assert!(matches!(open([&good[..], &[0]].concat()), Err(Error::Damaged { block: None })));
-        assert!(matches!(open([&good[..], &good[header..][..stored]].concat()), Err(Error::Damaged { block: None })));
+        let block = &good[HEADER..][..STORED];
+        for more in [&[0][..], block, &good] {
+            assert!(matches!(open([&good, more].concat()), Err(Error::Damaged { block: None })));
+        }
 
         let mut swapped = good.clone();
-        swapped.copy_within(header..header + stored, header + stored);
-        swapped[header..][..stored].copy_from_slice(&good[header + stored..][..stored]);
+        swapped.copy_within(HEADER..HEADER + STORED, HEADER + STORED);
+        swapped[HEADER..][..STORED].copy_from_slice(&good[HEADER + STORED..][..STORED]);
         assert!(matches!(open(swapped), Err(Error::Damaged { block: Some(1 | 2) })));
-        // The same block of another file with the same password.
-        let other = Keyring { salt: *b"0123456789abcdef", ..Keyring::single().unwrap() };
-        let other = FileCipher::encrypt_with(plain.len() as u64, b"key 2", None, Format::V2, &other, None).unwrap();
-        let mut framed = other.frame(plain);
-        other.process_parallel(&mut framed[header..], 0).unwrap();
+        // The same block of another file with the same password, and even the same salt.
+        let keyring = Keyring { salt: *b"0123456789abcdef", ..Keyring::single().unwrap() };
+        let other = FileCipher::encrypt_with(plain.len() as u64, b"key 2", None, Format::V2, &keyring, None).unwrap();
+        let other = encrypted(&other, &plain);
+        assert!(other[HEADER..] != good[HEADER..]);
         let mut mixed = good;
-        mixed[header..][..stored].copy_from_slice(&framed[header..][..stored]);
+        mixed[HEADER..][..STORED].copy_from_slice(&other[HEADER..][..STORED]);
         assert!(matches!(open(mixed), Err(Error::Damaged { block: Some(1) })));
     }
 
     /// Someone who changes the file on purpose can fix the checksum, but not the tag.
     #[test]
     fn a_forged_header_is_refused() {
-        let mut forged = fixed(sample(BLOCK_SIZE), None);
-        forged[5..13].copy_from_slice(&(BLOCK_SIZE as u64 - 9).to_le_bytes());
-        let sum = *blake3::hash(&forged[..77]).as_bytes();
-        forged[77..85].copy_from_slice(&sum[..8]);
-        assert!(matches!(open(forged.clone()), Err(Error::Damaged { block: None })));
-        // The same for a flag of some later version.
-        forged[4] = 2;
-        let sum = *blake3::hash(&forged[..77]).as_bytes();
-        forged[77..85].copy_from_slice(&sum[..8]);
-        assert!(matches!(open(forged), Err(Error::NeedsNewerVersion)));
+        let good = fixed(&sample(V2_BLOCK), V2_BLOCK);
+        let mut forged = good[..good.len() - 9].to_vec();
+        forged[8..16].copy_from_slice(&(V2_BLOCK as u64 - 9).to_le_bytes());
+        fix_checksum(&mut forged, HEADER);
+        assert!(matches!(open(forged), Err(Error::Damaged { block: None })));
+        // Less work to guess the password gives another key.
+        let mut forged = good;
+        forged[52] = 1;
+        fix_checksum(&mut forged, HEADER);
+        assert!(matches!(open(forged), Err(Error::WrongPassword)));
     }
 
     #[test]
-    fn damage_with_rsa_never_blames_the_password() {
+    fn later_versions_are_recognised() {
+        let good = fixed(&sample(9), V2_BLOCK);
+        // A flag, a block size, or a cost that is unknown or out of reason; a longer header.
+        for (at, value) in [(6, 2), (7, 40), (7, 0), (51, 255), (52, 0), (53, 1)] {
+            let mut later = good.clone();
+            later[at] = value;
+            assert!(matches!(open(later.clone()), Err(Error::Damaged { block: None })));
+            fix_checksum(&mut later, HEADER);
+            assert!(matches!(open(later), Err(Error::NeedsNewerVersion)), "{at}: {value}");
+        }
+        let mut longer = [&good[..56], &[0; 4], &good[56..]].concat();
+        longer[4] += 4;
+        fix_checksum(&mut longer, HEADER + 4);
+        assert!(matches!(open(longer), Err(Error::NeedsNewerVersion)));
+    }
+
+    #[test]
+    fn with_rsa_only_the_private_key_counts() {
         let public = PublicKey::from_pem(include_str!("../tests/fixtures/TEST_ONLY_public.pem")).unwrap();
         let private = PrivateKey::from_pem(include_str!("../tests/fixtures/TEST_ONLY_private.pem")).unwrap();
-        let good = fixed(sample(9), Some(public.wrap(b"key 2").unwrap()));
+        let file = FileCipher::encrypt(9, b"not used", Some(&public), Format::V2).unwrap();
+        let good = encrypted(&file, &sample(9));
         let open = |file| decrypt_bytes(file, Secret::PrivateKey(&private), 0);
         assert!(open(good.clone()).unwrap() == sample(9));
-        for at in (4..45).chain([46, 47, 100, 302, 310, 330, 342]) {
+        assert!(matches!(decrypt_bytes(good.clone(), Secret::Key(b"not used"), 0), Err(Error::NeedsPrivateKey)));
+        let other = PrivateKey::from_pem(&crate::KeyPair::generate(1024).unwrap().private_pem).unwrap();
+        assert!(matches!(decrypt_bytes(good.clone(), Secret::PrivateKey(&other), 0), Err(Error::WrongPrivateKey)));
+        for at in (4..file.header.len()).step_by(3) {
             let mut bad = good.clone();
             bad[at] ^= 1;
-            // Bit 0 of byte 4 says that there is a wrapped key.
             assert!(matches!(open(bad), Err(Error::Damaged { block: None })), "byte {at}");
         }
     }
@@ -618,9 +665,7 @@ mod tests {
     #[test]
     fn format_1_finds_most_wrong_keys() {
         for (len, found) in [(1, true), (BLOCK_SIZE - 16, true), (BLOCK_SIZE - 15, false), (BLOCK_SIZE, false)] {
-            let file = FileCipher::encrypt(len as u64, b"key 1", None, Format::V1).unwrap();
-            let mut data = file.frame(sample(len));
-            file.process_parallel(&mut data[9..], 0).unwrap();
+            let data = encrypted(&FileCipher::encrypt(len as u64, b"key 1", None, Format::V1).unwrap(), &sample(len));
             assert!(decrypt_bytes(data.clone(), Secret::Key(b"key 1"), 0).unwrap() == sample(len));
             let wrong = decrypt_bytes(data, Secret::Key(b"key 2"), 0);
             assert_eq!(matches!(wrong, Err(Error::WrongPasswordOrDamaged)), found, "{len} bytes");

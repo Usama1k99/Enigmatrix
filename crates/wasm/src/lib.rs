@@ -23,10 +23,11 @@ fn mistake(message: String) -> JsValue {
 
 /// Report after each block as `(percent, block, blocks)`.
 fn blocks(file: &core::FileCipher, data: &mut [u8], progress: Option<Function>) -> Result<(), JsValue> {
-    let mut work = file.workspace(1);
+    let mut work = core::Workspace::default();
     let total = file.blocks();
-    for (i, block) in (0..).zip(data[file.header().len()..].chunks_exact_mut(file.stored_block())) {
-        file.process(i, block, &mut work).map_err(error)?;
+    for i in 0..total {
+        let block = file.offset(i) as usize..file.offset(i + 1) as usize;
+        file.process(i, &mut data[block], &mut work).map_err(error)?;
         if let Some(f) = &progress {
             let done = (i + 1) as f64;
             f.call3(
@@ -40,7 +41,8 @@ fn blocks(file: &core::FileCipher, data: &mut [u8], progress: Option<Function>) 
     Ok(())
 }
 
-/// Encrypt a file's contents, optionally wrapping the key with a public RSA key.
+/// Encrypt a file's contents with a key, or for the holder of a private RSA key. With
+/// `public_pem`, format 2 uses a random key instead of `key`, which can be empty.
 ///
 /// `format` is 2 if left out. 1 is for versions up to 3.2.
 #[wasm_bindgen(js_name = encrypt)]
@@ -51,14 +53,14 @@ pub fn encrypt(
     progress: Option<Function>,
     format: Option<u32>,
 ) -> Result<Vec<u8>, JsValue> {
-    if key.chars().count() < core::MIN_KEY_LEN {
-        return Err(mistake(format!("Key must be at least {} characters long", core::MIN_KEY_LEN)));
-    }
     let format = match format {
         Some(n) => core::Format::from_number(n.into()).ok_or_else(|| mistake(format!("There is no format {n}")))?,
         None => core::Format::default(),
     };
     let rsa = public_pem.filter(|p| !p.is_empty()).map(|p| core::PublicKey::from_pem(&p)).transpose().map_err(error)?;
+    if key.chars().count() < core::MIN_KEY_LEN && (rsa.is_none() || format == core::Format::V1) {
+        return Err(mistake(format!("Key must be at least {} characters long", core::MIN_KEY_LEN)));
+    }
     let file = core::FileCipher::encrypt(data.len() as u64, key.as_bytes(), rsa.as_ref(), format).map_err(error)?;
     let mut data = file.frame(data);
     blocks(&file, &mut data, progress)?;

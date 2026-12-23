@@ -8,7 +8,7 @@ were made with `--format 1`.
 
 ## Features
 
-- **Fast.** Several blocks are processed at once with AVX2 or AVX-512, on as many cores as you allow. Many files share one pool of threads.
+- **Fast.** It encrypts about 1 GB per second on one core, and uses as many cores as you allow. Many files share one pool of threads.
 - **Small footprint.** Memory use doesn't grow with the size of the file.
 - **Notices mistakes.** A wrong key or a damaged file gives an error instead of garbage.
 - **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
@@ -77,12 +77,14 @@ Keys are never saved there: a command that has one is remembered as `<key>`.
 
 ## Security
 
-The format is described in [Encryption Algorithm](Encryption%20Algorithm.md). It is a home-made cipher that
-hasn't been reviewed by cryptographers. In particular:
+Files are encrypted with ChaCha20, checked with BLAKE3, and passwords go through Argon2id. These are published and well
+studied, but how Enigmatrix puts them together hasn't been reviewed by a cryptographer.
+[Encryption Algorithm](Encryption%20Algorithm.md) has the details, and
+[Encryption Algorithm Explained](Encryption%20Algorithm%20Explained.md) the same in simpler words.
 
 - Use a long, random key. Guessing is slowed down, but short keys can still be found. The panel can generate one.
-- Files in the old format 1 have no protection against changes, and share their subkeys if they share a key. Encrypt them
-  again if that matters to you.
+- Files in the old format 1 use a home-made cipher, have no protection against changes, and share their subkeys if they
+  share a key. Encrypt them again if that matters to you.
 
 ## Contributing
 

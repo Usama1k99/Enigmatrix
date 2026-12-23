@@ -8,7 +8,7 @@ jobs:
   bench:
     strategy: { matrix: { mode: ["", "--encrypt"] } }
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -16,9 +16,6 @@ jobs:
       - shell: bash
         run: |
           (cd before && cargo build --release -p enigmatrix-cli); mkdir bin; cp before/target/release/enigmatrix-cli.exe bin/old.exe; rm -rf before/target
-          for l in 16 18 19 20 21; do sed -i -E "s/const V2_BLOCK: usize = 1 << [0-9]+;/const V2_BLOCK: usize = 1 << $l;/" crates/core/src/lib.rs; cargo build --release -p enigmatrix-cli; cp target/release/enigmatrix-cli.exe bin/b$l.exe; done
-          E="3.2=bin/old.exe 64K=bin/b16.exe 256K=bin/b18.exe 512K=bin/b19.exe 1M=bin/b20.exe 2M=bin/b21.exe"
-          sleep 30
-          python crates/cli/bench.py --mb 700 --threads 1,4 --rounds 5 ${{ matrix.mode }} $E 2>/dev/null
-          python crates/cli/bench.py --mb 2500 --threads 4 --rounds 3 --uncached ${{ matrix.mode }} $E 2>/dev/null
-          python crates/cli/bench.py --batch 200x3 --rounds 5 ${{ matrix.mode }} $E 2>/dev/null | grep -v "processes x"
+          cargo build --release -p enigmatrix-cli; cp target/release/enigmatrix-cli.exe bin/new.exe; sleep 20
+          E="3.2=bin/old.exe new=bin/new.exe"
+          for a in "--mb 1000 --threads 1,4" "--batch 200x3" "--batch 10x100"; do timeout 240 python crates/cli/bench.py $a --rounds 6 ${{ matrix.mode }} $E 2>/dev/null | grep -v "processes x"; done
