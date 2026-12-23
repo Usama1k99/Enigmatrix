@@ -321,6 +321,12 @@ impl Bulk {
         self.entries.len()
     }
 
+    /// Files at a time: one for each core that may be used. When few are left, the engine
+    /// gives them the cores that are free.
+    fn at_once(&self) -> usize {
+        self.cores.clamp(1, self.len().max(1))
+    }
+
     /// The folder to show once it's done.
     pub fn folder(&self) -> Option<PathBuf> {
         self.to.clone().or_else(|| Some(self.entries.first()?.output.parent()?.to_path_buf()))
@@ -343,6 +349,7 @@ impl Bulk {
             rows.push(("RSA key", paths::file_name(rsa)));
         }
         rows.push(("Cores", self.cores.to_string()));
+        rows.push(("At a time", count(self.at_once())));
         if let Some(seconds) = self.seconds {
             rows.push(("Time", readable_time(seconds)));
         }
@@ -366,11 +373,11 @@ impl Bulk {
         self.outcome().damaged = self.damaged;
 
         let total: u64 = self.entries.iter().map(|e| e.weight).sum();
-        let files = Files { count: self.len(), ..Files::default() };
+        let files = Files { count: self.len(), at_once: self.at_once(), ..Files::default() };
         let live = Mutex::new(Live { files, active: BTreeMap::new(), work: 0 });
         job.show(0, total, live.lock().unwrap().files.clone(), None);
 
-        let queue = Queue::new(Limits { threads: self.cores, ..Limits::default() });
+        let queue = Queue::new(Limits { threads: self.cores, files: self.at_once(), ..Limits::default() });
         let made = self.make_folders();
         let mut ids = HashMap::new();
         let mut planned: HashSet<_> = self.entries.iter().map(|e| same_key(&e.output)).collect();

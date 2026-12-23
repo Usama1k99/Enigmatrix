@@ -519,6 +519,7 @@ fn many_files_round_trip() {
     make(&b, &files);
     let asked = b.run("encrypt in out \"secret key\" --recursive");
     assert!(asked.contains("Encrypt 4 files? (y/n)"), "{asked}");
+    assert!(asked.lines().any(|l| l.contains("At a time") && l.ends_with("2 files")), "one for each core: {asked}");
     assert!(!b.dir.join("out").exists(), "nothing happens before the answer");
     let out = b.run("y");
     // Every file keeps its own bar, and the total comes last.
@@ -617,7 +618,7 @@ fn cancelling_many_keeps_the_finished_ones() {
     let mut slots: Vec<_> = b.meter.as_ref().unwrap().files.as_ref().unwrap().active.iter().map(|f| f.slot).collect();
     slots.sort();
     slots.dedup();
-    assert!(slots.len() >= 2 && slots.iter().all(|s| *s < 4), "{slots:?}");
+    assert!(slots == [0, 1], "{slots:?}");
     assert!(b.screen.pinned.as_ref().unwrap().starts_with("Total "));
     // Clearing the terminal doesn't lose the bars of the files under way.
     b.screen.clear();

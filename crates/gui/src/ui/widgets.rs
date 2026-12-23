@@ -392,7 +392,7 @@ impl Ux {
         ui.add_space(-10.0);
         // Room for as many as run at once, so that nothing moves while they come and go.
         let used = files.active.iter().map(|f| f.slot + 1).max().unwrap_or(0);
-        let rows = used.max(files.count.min(4)) as f32;
+        let rows = used.max(files.at_once) as f32;
         let height = (rows * ROW).min(most.max(1.5 * ROW));
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 2.0 * PAD), Sense::hover());
         self.well(ui.painter(), rect.shrink(2.0), 12.0, 1, WELL);

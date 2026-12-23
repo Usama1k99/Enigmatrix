@@ -32,6 +32,8 @@ impl End {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Files {
     pub count: usize,
+    /// Most of them that are worked on at a time.
+    pub at_once: usize,
     pub done: usize,
     pub failed: usize,
     /// The ones being worked on.
