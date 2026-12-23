@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [Unreleased]
+
+### Added
+
+* **A title bar of our own** in the app's style, with minimize, maximize and close on the right in Mac colours. Drag it to move the window, or double-click it to maximize.
+* Rounded window corners on Windows 11.
+
+### Changed
+
+* Pop-up alerts go away after 2 seconds, even with the pointer over them.
+
+### Fixed
+
+* The saved fullscreen mode is used when the app starts.
+
 ## [3.1.0] - 2026-12-23
 
 A clearer side panel. The engine and the file format are unchanged.

@@ -25,6 +25,11 @@ pub const LAMP: Color32 = hex(0xF2BE4E);
 pub const VERIFIED: Color32 = hex(0x7CCFA8);
 pub const FAULT: Color32 = hex(0xE5696B);
 
+// The window's buttons, as on a Mac.
+pub const CLOSE: Color32 = hex(0xFF5F57);
+pub const MINIMIZE: Color32 = hex(0xFEBC2E);
+pub const MAXIMIZE: Color32 = hex(0x28C840);
+
 // The terminal keeps the original phosphor palette.
 pub const CRT_GLASS: Color32 = hex(0x020503);
 pub const CRT_TEXT: Color32 = hex(0x00FF00);
