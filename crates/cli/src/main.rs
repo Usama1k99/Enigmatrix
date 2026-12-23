@@ -2,12 +2,15 @@
 //! subprocess. `--mode encrypt|decrypt` is the interface of the old
 //! `u92_decrypt.py` bridge: same options, same JSON, same exit codes.
 
+mod batch;
+mod stop;
+
 use std::ffi::OsString;
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf, absolute};
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use enigmatrix_core::*;
@@ -19,6 +22,7 @@ Encrypt and decrypt files with Enigmatrix.
 Usage:
   enigmatrix-cli encrypt -i <file> -o <file> [-k <key>] [--rsa <public.pem>]
   enigmatrix-cli decrypt -i <file> -o <file> [-k <key> | --rsa <private.pem>]
+  enigmatrix-cli batch   [-k <key>] [--rsa <key.pem>]
   enigmatrix-cli info    -i <file>
   enigmatrix-cli keygen  -o <folder> --name <name>
 
@@ -26,10 +30,28 @@ Options:
   -k, --key <key>          The key. Other programs can see it here, so prefer the
                            ENIGMATRIX_KEY environment variable
       --rsa <file>         RSA key (.pem) that wraps or unwraps the key
-      --cores <n>          Threads to use (default: all)
+      --cores <n>          Most threads to use (default: all). Fewer run when the
+                           disk is what limits the speed
+      --max-memory <size>  Roughly the most memory to use, like 200M or 1G
       --progress-file <f>  Keep the percentage done in this file while running
       --json               Print the result as one line of JSON
       --mode <mode>        \"--mode encrypt\" is \"encrypt --json\", and so on
+      --commands <file>    Obey commands added to this file while running; - reads
+                           standard input
+
+Batch: many files at once, controlled by JSON commands, one per line:
+      --commands <file>    Where to read them (default: standard input)
+      --events <file>      Where to report, as JSON lines (default: standard output)
+      --files <n>          Most files at a time (default: 4)
+
+  {\"command\": \"add\", \"id\": \"1\", \"mode\": \"encrypt\", \"input\": \"a\", \"output\": \"b\"}
+                                       also \"key\" and \"rsa\", if not given above
+  {\"command\": \"cancel\", \"id\": \"1\"}   stop one file
+  {\"command\": \"threads\", \"value\": 4}  change --cores; works without batch too
+  {\"command\": \"files\", \"value\": 2}    change --files
+  {\"command\": \"stop\"}                 cancel everything; works without batch too
+  {\"command\": \"close\"}                no more commands: finish the files and exit
+                                       (as does the end of standard input)
 ";
 
 #[derive(Default)]
@@ -40,13 +62,48 @@ struct Args {
     key: Option<String>,
     rsa: Option<PathBuf>,
     name: Option<String>,
-    cores: usize,
+    limits: Limits,
+    commands: Option<PathBuf>,
+    events: Option<PathBuf>,
     progress_file: Option<PathBuf>,
     json: bool,
 }
 
-type Failure = Box<dyn std::error::Error>;
-type Result<T, E = Failure> = std::result::Result<T, E>;
+/// Why something failed: a code for programs and a message for people.
+struct Problem {
+    code: &'static str,
+    message: String,
+}
+
+type Result<T, E = Problem> = std::result::Result<T, E>;
+
+impl From<Error> for Problem {
+    fn from(e: Error) -> Self {
+        Problem { code: e.code(), message: e.to_string() }
+    }
+}
+
+impl From<lexopt::Error> for Problem {
+    fn from(e: lexopt::Error) -> Self {
+        usage(e.to_string())
+    }
+}
+
+fn usage(message: String) -> Problem {
+    Problem { code: "bad_arguments", message }
+}
+
+/// Bytes from "200M", "1G", or a plain number of megabytes.
+fn size(text: &str) -> Result<usize> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match text[digits.len()..].to_ascii_uppercase().as_str() {
+        "" | "M" | "MB" | "MIB" => 20,
+        "G" | "GB" | "GIB" => 30,
+        _ => return Err(usage(format!("Not a size: {text}"))),
+    };
+    let number: Option<usize> = digits.parse().ok().filter(|n| *n > 0);
+    number.and_then(|n| n.checked_mul(1 << shift)).ok_or_else(|| usage(format!("Not a size: {text}")))
+}
 
 fn parse() -> Result<Args> {
     use lexopt::prelude::*;
@@ -73,7 +130,11 @@ fn parse() -> Result<Args> {
             Short('k') | Long("key") => args.key = Some(parser.value()?.string()?).filter(|k| !k.is_empty()),
             Long("rsa") => args.rsa = path(parser.value()?),
             Long("name") => args.name = Some(parser.value()?.string()?),
-            Long("cores") => args.cores = parser.value()?.parse()?,
+            Long("cores") => args.limits.threads = parser.value()?.parse()?,
+            Long("files") => args.limits.files = parser.value()?.parse()?,
+            Long("max-memory") => args.limits.memory = size(&parser.value()?.string()?)?,
+            Long("commands") => args.commands = path(parser.value()?),
+            Long("events") => args.events = path(parser.value()?),
             Long("progress-file") => args.progress_file = path(parser.value()?),
             Long("json") => args.json = true,
             Value(v) if args.command.is_empty() => args.command = v.string()?,
@@ -87,20 +148,57 @@ fn parse() -> Result<Args> {
 }
 
 fn need<'a, T>(value: &'a Option<T>, option: &str) -> Result<&'a T> {
-    value.as_ref().ok_or_else(|| format!("Missing {option}").into())
+    value.as_ref().ok_or_else(|| usage(format!("Missing {option}")))
 }
 
-/// The key as bytes, if it's long enough.
-fn password(args: &Args) -> Result<&[u8]> {
-    let key = args.key.as_deref().unwrap_or("");
-    if key.chars().count() < MIN_KEY_LEN {
-        return Err(format!("Password too short (minimum {MIN_KEY_LEN} characters)").into());
+/// One file to encrypt or decrypt, as asked for.
+struct Request {
+    encrypt: bool,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    key: Option<String>,
+    rsa: Option<PathBuf>,
+}
+
+impl Request {
+    /// The work, and the full path of the output.
+    fn task(&self) -> Result<(Task, PathBuf)> {
+        let full = |path, option| Ok::<_, Problem>(absolute(need(path, option)?).map_err(Error::Io)?);
+        let (input, output) = (full(&self.input, "--input")?, full(&self.output, "--output")?);
+        if !input.is_file() {
+            let message = format!("Input file not found: {}", input.display());
+            return Err(Problem { code: "input_not_found", message });
+        }
+        let task = if self.encrypt {
+            let key = self.password()?;
+            let rsa = self.rsa.as_deref().map(|p| Ok::<_, Problem>(PublicKey::from_pem(&read_pem(p)?)?)).transpose()?;
+            Task::encrypt(&input, &output, key, rsa.as_ref())
+        } else if Info::read(&input)?.needs_private_key() {
+            let pem = self.rsa.as_deref().ok_or(Error::NeedsPrivateKey)?;
+            let rsa = PrivateKey::from_pem(&read_pem(pem)?)?;
+            Task::decrypt(&input, &output, Secret::PrivateKey(&rsa))
+        } else {
+            Task::decrypt(&input, &output, Secret::Key(self.password()?))
+        };
+        Ok((task, output))
     }
-    Ok(key.as_bytes())
+
+    /// The key as bytes, if it's long enough.
+    fn password(&self) -> Result<&[u8]> {
+        let key = self.key.as_deref().unwrap_or("");
+        if key.chars().count() < MIN_KEY_LEN {
+            let message = format!("Password too short (minimum {MIN_KEY_LEN} characters)");
+            return Err(Problem { code: "password_too_short", message });
+        }
+        Ok(key.as_bytes())
+    }
 }
 
 fn read_pem(path: &Path) -> Result<String> {
-    fs::read_to_string(path).map_err(|e| format!("Couldn't read RSA key file {}: {e}", path.display()).into())
+    fs::read_to_string(path).map_err(|e| {
+        let message = format!("Couldn't read RSA key file {}: {e}", path.display());
+        Problem { code: "bad_rsa_key", message }
+    })
 }
 
 /// Publishes the percentage by replacing the file, so readers never see half of it.
@@ -144,43 +242,55 @@ impl Drop for ProgressFile {
 }
 
 fn crypt(args: &Args, encrypt: bool) -> Result<PathBuf> {
-    let (input, output) = (absolute(need(&args.input, "--input")?)?, absolute(need(&args.output, "--output")?)?);
-    if !input.is_file() {
-        return Err(format!("Input file not found: {}", input.display()).into());
+    let Args { input, output, key, rsa, .. } = args;
+    let request = Request { encrypt, input: input.clone(), output: output.clone(), key: key.clone(), rsa: rsa.clone() };
+    let (task, output) = request.task()?;
+    let queue = Arc::new(Queue::new(args.limits));
+    queue.add(task)?;
+    queue.close();
+    stop::listen(&queue);
+    if let Some(commands) = &args.commands {
+        batch::control_one(queue.clone(), commands.clone());
     }
     let progress_file = args.progress_file.clone().map(ProgressFile::new);
-    let report = |done: u64, total: u64| {
-        if let Some(file) = &progress_file {
-            file.update(done * 100 / total);
+    let result = Mutex::new(Ok(()));
+    queue.run(&|_, event| {
+        match event {
+            Event::Started { .. } => {}
+            Event::Progress { done, total } => {
+                if let Some(file) = &progress_file {
+                    file.update(done * 100 / total);
+                }
+            }
+            Event::Finished(outcome) => *result.lock().unwrap() = outcome,
         }
         ControlFlow::Continue(())
-    };
-    let options = Options { threads: args.cores, progress: Some(&report) };
-
-    if encrypt {
-        let key = password(args)?;
-        let rsa = args.rsa.as_deref().map(|p| Ok::<_, Failure>(PublicKey::from_pem(&read_pem(p)?)?)).transpose()?;
-        encrypt_file(&input, &output, key, rsa.as_ref(), options)?;
-    } else if Info::read(&input)?.needs_private_key() {
-        let pem = args.rsa.as_deref().ok_or(Error::NeedsPrivateKey)?;
-        let rsa = PrivateKey::from_pem(&read_pem(pem)?)?;
-        decrypt_file(&input, &output, Secret::PrivateKey(&rsa), options)?;
-    } else {
-        decrypt_file(&input, &output, Secret::Key(password(args)?), options)?;
-    }
+    });
+    result.into_inner().unwrap()?;
     Ok(output)
 }
 
-fn run(args: &Args) -> Result<()> {
+fn run(args: Args) -> Result<ExitCode> {
     match args.command.as_str() {
         mode @ ("encrypt" | "decrypt") => {
             let start = Instant::now();
-            let output = crypt(args, mode == "encrypt")?;
+            let output = crypt(&args, mode == "encrypt")?;
             if args.json {
                 println!("{}", json!({"status": "ok", "output": output.to_string_lossy()}));
             } else {
                 println!("{} in {:.2} s", output.display(), start.elapsed().as_secs_f64());
             }
+        }
+        "batch" => {
+            let queue = Arc::new(Queue::new(args.limits));
+            stop::listen(&queue);
+            let batch = Arc::new(batch::Batch::new(queue, args.key, args.rsa, args.events.as_deref())?);
+            let all_good = batch.run(args.commands.unwrap_or_else(|| "-".into()));
+            return Ok(match all_good {
+                _ if stop::requested() => stop::EXIT_CODE.into(),
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            });
         }
         "info" => {
             let info = Info::read(need(&args.input, "--input")?)?;
@@ -203,24 +313,24 @@ fn run(args: &Args) -> Result<()> {
                 println!("{}\n{}", private.display(), public.display());
             }
         }
-        "" => return Err(format!("Nothing to do\n\n{HELP}").into()),
-        other => return Err(format!("Unknown command \"{other}\"\n\n{HELP}").into()),
+        "" => return Err(usage(format!("Nothing to do\n\n{HELP}"))),
+        other => return Err(usage(format!("Unknown command \"{other}\"\n\n{HELP}"))),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     // Parse errors come before we know whether JSON was asked for.
     let json = std::env::args_os().any(|a| a == "--json" || a.to_string_lossy().starts_with("--mode"));
-    match parse().and_then(|args| run(&args)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+    match parse().and_then(run) {
+        Ok(code) => code,
+        Err(Problem { code, message }) => {
             if json {
-                println!("{}", json!({"status": "error", "message": e.to_string()}));
+                println!("{}", json!({"status": "error", "code": code, "message": message}));
             } else {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {message}");
             }
-            ExitCode::FAILURE
+            if code == Error::Cancelled.code() { stop::EXIT_CODE.into() } else { ExitCode::FAILURE }
         }
     }
 }

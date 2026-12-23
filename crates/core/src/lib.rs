@@ -12,7 +12,8 @@
 //!
 //! Files work with [`encrypt_file`] / [`decrypt_file`], buffers with
 //! [`encrypt_bytes`] / [`decrypt_bytes`], and [`Cipher`] transforms any range of
-//! blocks for callers that do their own I/O.
+//! blocks for callers that do their own I/O. [`Queue`] runs many files on one pool of
+//! threads, with limits that can change while it works.
 
 mod block;
 mod cipher;
@@ -21,7 +22,11 @@ mod error;
 mod file;
 mod header;
 mod memory;
+#[cfg(any(unix, windows))]
+mod output;
 mod pyrandom;
+#[cfg(any(unix, windows))]
+mod queue;
 mod rsa;
 mod sha512;
 
@@ -31,6 +36,8 @@ pub use error::{Error, Result};
 pub use file::{Options, Progress, decrypt_file, encrypt_file};
 pub use header::{Header, Info, encrypted_size};
 pub use memory::{decrypt_bytes, encrypt_bytes, frame, unframe};
+#[cfg(any(unix, windows))]
+pub use queue::{Event, Id, Limits, Listener, Queue, Task};
 pub use rsa::{KeyKind, KeyPair, PrivateKey, PublicKey, RSA_KEY_BITS, key_kind};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

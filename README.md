@@ -7,7 +7,7 @@ Files encrypted with Enigmatrix 2.7.0 and 2.8.0 decrypt exactly as before.
 
 ## Features
 
-- **Fast.** Several blocks are processed at once with AVX2 or AVX-512, on as many cores as you allow.
+- **Fast.** Several blocks are processed at once with AVX2 or AVX-512, on as many cores as you allow. Many files share one pool of threads.
 - **Small footprint.** Memory use doesn't grow with the size of the file.
 - **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
 - **Panel and terminal.** Drop a file on the panel, or type commands with completion, history and search.
