@@ -57,7 +57,7 @@ impl Bench {
         let started = Instant::now();
         loop {
             self.app.poll();
-            if self.app.job.is_none() {
+            if !self.app.busy() {
                 return;
             }
             assert!(started.elapsed() < Duration::from_secs(120), "stuck");
@@ -491,4 +491,246 @@ fn names_and_numbers() {
     assert_eq!(to("a.pdf.EMX", Op::Decrypt), "a.pdf");
     assert_eq!(to("a.pdf.enx", Op::Decrypt), "a.pdf");
     assert_eq!(to("a.pdf", Op::Decrypt), "a (decrypted).pdf");
+}
+
+/// Files for the tests of many at once, by name and size.
+fn make(b: &Bench, files: &[(&str, usize)]) {
+    for (name, size) in files {
+        let path = b.dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![name.len() as u8; *size]).unwrap();
+    }
+}
+
+/// What is in a folder.
+fn names(folder: PathBuf) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap().map(Result::unwrap);
+    // Antivirus programs make copies that are gone within a millisecond, but still listed.
+    let mut names: Vec<_> =
+        entries.filter(|e| e.path().exists()).map(|e| e.file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn many_files_round_trip() {
+    let mut b = Bench::new("many");
+    let files = [("in/a.txt", 5), ("in/empty.txt", 0), ("in/big.bin", 5 << 20), ("in/sub/a.txt", 1 << 20)];
+    make(&b, &files);
+    let asked = b.run("encrypt in out \"secret key\" --recursive");
+    assert!(asked.contains("Encrypt 4 files? (y/n)"), "{asked}");
+    assert!(!b.dir.join("out").exists(), "nothing happens before the answer");
+    let out = b.run("y");
+    // Two lines, however many files there are.
+    let bars = |start: &str| out.lines().filter(|l| l.starts_with(start)).count();
+    assert_eq!((bars("File "), bars("Total ")), (1, 1), "{out}");
+    let total = out.lines().find(|l| l.starts_with("Total ")).unwrap();
+    assert!(total.contains("100") && total.ends_with("4 of 4 files"), "{total}");
+    assert_eq!(names(b.dir.join("out")), ["a.txt.emx", "big.bin.emx", "empty.txt.emx", "sub"]);
+    let opened = core::decrypt_bytes(b.read("out/big.bin.emx"), core::Secret::Key(b"secret key"), 2).unwrap();
+    assert!(opened == b.read("in/big.bin"), "differs from the core");
+    b.run("decrypt out back \"secret key\" -r -y");
+    for (name, _) in files {
+        assert!(b.read(&name.replace("in/", "back/")) == b.read(name), "{name}");
+    }
+    let saved = fs::read_to_string(b.dir.join("config.json")).unwrap();
+    assert!(!saved.contains("secret key"), "{saved}");
+}
+
+#[test]
+fn many_files_replace_nothing() {
+    let mut b = Bench::new("many-names");
+    make(&b, &[("one/a.txt", 3), ("two/a.txt", 4), ("out/a.txt.emx", 5), ("c.jpg", 6), ("d.JPG", 7), ("e.png", 8)]);
+    // The same file twice, and two that want the same name as one that exists.
+    let (one, two) = (b.dir.join("one/a.txt"), b.dir.join("two/a.txt"));
+    b.use_paths(vec![one.clone(), two.clone(), one.clone()]);
+    b.wait();
+    assert_eq!(b.many.as_ref().unwrap().items.len(), 2);
+    let folder = b.dir.join("out");
+    b.use_output_folder(Some(&folder));
+    *b.panel.key = "secret".into();
+    b.panel_start(Op::Encrypt);
+    // Another program takes a name while the question is open.
+    make(&b, &[("out/a.txt (1).emx", 9)]);
+    b.panel_run();
+    b.wait();
+    assert_eq!((b.read("out/a.txt.emx").len(), b.read("out/a.txt (1).emx").len()), (5, 9));
+    assert_eq!(names(folder).len(), 4, "{}", b.screen.text());
+    let meter = b.meter.as_ref().unwrap();
+    assert_eq!((meter.state, meter.share), (MeterState::Done, 1.0));
+
+    // A pattern takes only what fits, and running it again skips what's encrypted.
+    b.run("encrypt *.jpg . secret -y");
+    let made: Vec<_> = names(b.dir.clone()).into_iter().filter(|n| n.ends_with(".emx")).collect();
+    assert_eq!(made, ["c.jpg.emx", "d.JPG.emx"]);
+    let again = b.run("encrypt *.jpg* new secret -y");
+    assert!(again.contains("Skipped 2 files already encrypted."), "{again}");
+}
+
+#[test]
+fn one_bad_file_does_not_stop_the_others() {
+    let mut b = Bench::new("many-bad");
+    make(&b, &[("in/a.txt", 3), ("in/b.txt", 4), ("in/c.txt", 5)]);
+    let folder = b.dir.join("in");
+    b.use_paths(vec![folder]);
+    b.wait();
+    *b.panel.key = "secret".into();
+    b.panel_start(Op::Encrypt);
+    fs::remove_file(b.dir.join("in/b.txt")).unwrap();
+    b.panel_run();
+    b.wait();
+    assert_eq!(names(b.dir.join("in")), ["a.txt", "a.txt.emx", "c.txt", "c.txt.emx"]);
+    let shown = b.screen.text();
+    assert!(shown.contains("b.txt: ") && shown.contains("Encrypted 2 files"), "{shown}");
+    assert!(b.panel.problem(Field::General).unwrap().contains("1 of 3 files couldn't be encrypted"));
+    assert_eq!(b.meter.as_ref().unwrap().state, MeterState::Failed);
+}
+
+#[test]
+fn cancelling_many_keeps_the_finished_ones() {
+    let mut b = Bench::new("many-cancel");
+    make(&b, &[("in/a.txt", 3)]);
+    for name in ["b.bin", "c.bin", "d.bin", "e.bin", "f.bin", "g/h.bin"] {
+        let path = b.dir.join("in").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path).unwrap().set_len(1 << 30).unwrap();
+    }
+    b.submit("encrypt in out secret -r -y");
+    let started = Instant::now();
+    while !b.dir.join("out/a.txt.emx").exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", b.screen.text());
+        b.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    b.cancel_job();
+    b.wait();
+    let shown = b.screen.text();
+    assert!(shown.contains("Cancelled. 1 file finished before that"), "{shown}");
+    assert_eq!(names(b.dir.join("out")), ["a.txt.emx"], "no halves and no empty folders");
+}
+
+#[test]
+fn many_files_with_rsa() {
+    let mut b = Bench::new("many-rsa");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures");
+    fs::create_dir(b.dir.join("keys")).unwrap();
+    for kind in ["public", "private"] {
+        fs::copy(fixtures.join(format!("TEST_ONLY_{kind}.pem")), b.dir.join(format!("keys/{kind}.pem"))).unwrap();
+    }
+    make(&b, &[("in/a.txt", 3), ("in/b.txt", 4)]);
+    b.run("rsa dir keys");
+    b.run("encrypt in/a.txt mixed.emx secret -y");
+    // Which needs no password in the new format, but does in the old one.
+    let refused = b.run("encrypt in old --rsa public --format 1 -y");
+    assert!(refused.contains("Enter a key"), "{refused}");
+    b.run("encrypt in locked --rsa public -y");
+    fs::rename(b.dir.join("mixed.emx"), b.dir.join("locked/c.txt.emx")).unwrap();
+    // Some open with the private key and one with the password.
+    let refused = b.run("decrypt locked back secret -y");
+    assert!(refused.contains("2 files were encrypted with an RSA key"), "{refused}");
+    b.run("decrypt locked back secret --rsa private -y");
+    assert!(b.read("back/a.txt") == b.read("in/a.txt") && b.read("back/b.txt") == b.read("in/b.txt"));
+    assert!(b.read("back/c.txt") == b.read("in/a.txt"));
+}
+
+#[test]
+fn mistakes_with_many_files_are_explained() {
+    let mut b = Bench::new("many-mistakes");
+    make(&b, &[("in/a.txt", 3), ("file.txt", 3)]);
+    fs::create_dir(b.dir.join("empty")).unwrap();
+    for (line, message) in [
+        ("encrypt empty out secret -y", "There are no files there"),
+        ("encrypt *.mp4 out secret -y", "There are no files there"),
+        ("encrypt no/*.txt out secret -y", "No such folder"),
+        ("encrypt i*/a.txt out secret -y", "only work in the last part"),
+        ("encrypt in file.txt secret -y", "need a folder to go to"),
+        ("encrypt in out abc -y", "Use at least 4 characters"),
+        ("decrypt in out secret -y", "None of these files were encrypted"),
+    ] {
+        let out = b.run(line);
+        assert!(out.contains(message), "{line}: {out}");
+    }
+    assert!(!b.dir.join("out").exists());
+}
+
+#[test]
+fn many_damaged_files() {
+    let mut b = Bench::new("many-damaged");
+    make(&b, &[("in/a.bin", 3 << 20), ("in/b.bin", 2 << 20), ("in/c.bin", 9), ("in/d.bin", 2 << 20)]);
+    b.run("encrypt in vault secret -y");
+    b.run("encrypt in/d.bin vault/old.enx secret -y --format 1");
+    let mut flipped = b.read("vault/a.bin.emx");
+    flipped[1_500_000] ^= 1;
+    fs::write(b.dir.join("vault/a.bin.emx"), &flipped).unwrap();
+    let half = b.read("vault/b.bin.emx");
+    fs::write(b.dir.join("vault/b.bin.emx"), &half[..1_500_000]).unwrap();
+    // Only its name shows what this was.
+    let half = b.read("vault/old.enx");
+    fs::write(b.dir.join("vault/old.enx"), &half[..1_500_000]).unwrap();
+
+    // Encrypting doesn't take the damaged ones for plain files.
+    make(&b, &[("vault/new.txt", 5)]);
+    let out = b.run("encrypt vault again secret -y");
+    assert!(out.contains("b.bin.emx: This file is damaged") && out.contains("old.enx: "), "{out}");
+    assert_eq!(names(b.dir.join("again")), ["new.txt.emx"]);
+    let folder = b.dir.join("vault");
+    b.use_paths(vec![folder]);
+    b.wait();
+    assert_eq!(b.many.as_ref().unwrap().damaged, 2);
+    let single = b.dir.join("vault/b.bin.emx");
+    b.use_file(&single);
+    assert_eq!(b.input.as_ref().unwrap().likely_op(), Op::Decrypt);
+
+    let out = b.run("decrypt vault back secret -y");
+    assert!(out.contains("a.bin.emx: This file is damaged, at block 2") && out.contains("--force"), "{out}");
+    assert!(out.contains("3 of 5 files couldn't be decrypted"), "{out}");
+    assert_eq!(names(b.dir.join("back")), ["c.bin", "d.bin"]);
+
+    let out = b.run("decrypt vault saved secret -y --force");
+    assert_eq!(names(b.dir.join("saved")), ["a.bin", "b.bin", "c.bin", "d.bin", "old"], "{out}");
+    assert!(out.contains("a.bin.emx: 1 damaged or missing blocks"), "{out}");
+    assert!(b.read("saved/b.bin")[..1 << 20] == b.read("in/b.bin")[..1 << 20]);
+    let wrong = b.run("decrypt vault none wrong-key -y");
+    assert!(wrong.contains("c.bin.emx: Wrong password") && !b.dir.join("none").exists(), "{wrong}");
+}
+
+#[test]
+fn many_files_of_the_old_format() {
+    let mut b = Bench::new("many-old");
+    make(&b, &[("in/a.txt", 3), ("in/b.txt", 2 << 20)]);
+    b.run("encrypt in old secret -y --format 1");
+    let expected = core::encrypt_bytes_as(core::Format::V1, b.read("in/b.txt"), b"secret", None, 2).unwrap();
+    assert!(b.read("old/b.txt.emx") == expected, "differs from the core");
+    fs::rename(b.dir.join("old/a.txt.emx"), b.dir.join("old/a.txt.enx")).unwrap();
+    let out = b.run("decrypt old back secret -y");
+    assert!(out.contains("2 files of the old format can't be checked reliably"), "{out}");
+    assert!(b.read("back/a.txt") == b.read("in/a.txt") && b.read("back/b.txt") == b.read("in/b.txt"));
+    // Options that make no sense are refused.
+    for (line, message) in [
+        ("encrypt in x secret -y --force", "Unknown option --force"),
+        ("decrypt old x secret -y --format 1", "Unknown option --format"),
+        ("encrypt in x secret -y --format 3", "format"),
+    ] {
+        let out = b.run(line);
+        let out = out.split_once('\n').unwrap().1;
+        assert!(out.contains(message) && !b.dir.join("x").exists(), "{line}: {out}");
+    }
+}
+
+#[test]
+fn many_files_in_the_panel_with_rsa() {
+    let mut b = Bench::new("many-panel-rsa");
+    make(&b, &[("in/a.txt", 3), ("in/b.txt", 4)]);
+    let key = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/TEST_ONLY_public.pem");
+    let folder = b.dir.join("in");
+    b.use_paths(vec![folder]);
+    b.wait();
+    b.panel_start(Op::Encrypt);
+    assert!(b.panel.problem(Field::Key).is_some() && !b.encrypts_for_rsa());
+    b.use_rsa_file(&key);
+    assert!(b.encrypts_for_rsa());
+    b.panel_start(Op::Encrypt);
+    b.panel_run();
+    b.wait();
+    assert_eq!(names(b.dir.join("in")), ["a.txt", "a.txt.emx", "b.txt", "b.txt.emx"], "{}", b.screen.text());
 }

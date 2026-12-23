@@ -220,7 +220,7 @@ impl Console {
                     let line = alpha(CRT_DIM, 0.9);
                     dashed(painter, pos2(origin.x - 6.0, top - 2.0), pos2(view.right() - 16.0, top - 2.0), line);
                 }
-                let busy = app.job.is_some();
+                let busy = app.busy();
                 let end = if busy { ui.clip_rect().bottom() } else { origin.y + rows.rows.len() as f32 * height };
                 let bar = Rect::from_min_max(pos2(origin.x - 9.0, top), pos2(origin.x - 6.0, end.max(top)));
                 painter.rect_filled(bar, 0.0, alpha(CRT_TEXT, if busy { 0.75 } else { 0.35 }));
@@ -392,7 +392,7 @@ impl Console {
         if !in_prompt && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             if self.selected.is_some_and(|(a, b)| a != b) {
                 ui.ctx().copy_text(selection_text(&app.screen, self.selected));
-            } else if app.job.is_some() {
+            } else if app.busy() {
                 app.cancel_job();
             } else {
                 app.cancel_question();
@@ -481,7 +481,7 @@ mod tests {
         screen.set_live(live, "something longer");
         view.update(&mut screen, 8);
         assert_eq!(view.starts, [0, 2, 3]);
-        assert_eq!(view.rows.len(), 5);
+        assert_eq!(view.rows.len(), 4, "a rewritten line stays one row");
         screen.clear();
         screen.plain("new");
         view.update(&mut screen, 8);

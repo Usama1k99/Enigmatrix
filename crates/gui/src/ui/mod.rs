@@ -30,13 +30,17 @@ const LAUNCH: f32 = 780.0;
 pub enum Ask {
     Input,
     Output,
+    /// Where the results of several files go.
+    OutputFolder,
     RsaKey,
-    RsaFolder { then_new_pair: bool },
+    RsaFolder {
+        then_new_pair: bool,
+    },
 }
 
 /// System file dialogs, on their own thread so the window keeps drawing.
 pub struct Dialogs {
-    open: Option<(Ask, Receiver<Option<PathBuf>>)>,
+    open: Option<(Ask, Receiver<Vec<PathBuf>>)>,
     wake: Wake,
 }
 
@@ -46,11 +50,19 @@ impl Dialogs {
             return;
         }
         let dialog = rfd::FileDialog::new();
-        let input_folder = app.input.as_ref().and_then(|i| i.path.parent());
-        let pick: Box<dyn FnOnce() -> Option<PathBuf> + Send> = match ask {
+        let first = app.many.as_ref().and_then(|m| m.items.first()).map(|i| &i.path);
+        let input_folder = app.input.as_ref().map(|i| &i.path).or(first).and_then(|path| path.parent());
+        let pick: Box<dyn FnOnce() -> Vec<PathBuf> + Send> = match ask {
             Ask::Input => {
-                let dialog = dialog.set_title("Choose a file").set_directory(input_folder.unwrap_or(&app.cwd));
-                Box::new(move || dialog.pick_file())
+                let dialog =
+                    dialog.set_title("Choose one or more files").set_directory(input_folder.unwrap_or(&app.cwd));
+                Box::new(move || dialog.pick_files().unwrap_or_default())
+            }
+            Ask::OutputFolder => {
+                let folder = app.many.as_ref().and_then(|m| m.to.as_deref()).or(input_folder);
+                let dialog = dialog.set_title("Choose a folder for the results");
+                let dialog = dialog.set_directory(folder.unwrap_or(&app.cwd));
+                Box::new(move || dialog.pick_folder().into_iter().collect())
             }
             Ask::Output => {
                 let mut dialog = dialog.set_title("Save as");
@@ -58,19 +70,19 @@ impl Dialogs {
                     dialog = dialog.set_file_name(crate::paths::file_name(output));
                     dialog = dialog.set_directory(output.parent().unwrap_or(&app.cwd));
                 }
-                Box::new(move || dialog.save_file())
+                Box::new(move || dialog.save_file().into_iter().collect())
             }
             Ask::RsaKey => {
                 let chosen = app.rsa_file.as_deref().map(Path::new).and_then(Path::parent).filter(|p| p.is_absolute());
                 let folder = chosen.or(app.settings.rsa_folder().filter(|f| f.is_dir())).or(input_folder);
                 let dialog = dialog.set_title("Choose an RSA key").set_directory(folder.unwrap_or(&app.cwd));
                 let dialog = dialog.add_filter("RSA keys (*.pem)", &["pem"]).add_filter("All files", &["*"]);
-                Box::new(move || dialog.pick_file())
+                Box::new(move || dialog.pick_file().into_iter().collect())
             }
             Ask::RsaFolder { .. } => {
                 let folder = app.settings.rsa_folder().unwrap_or(&app.cwd);
                 let dialog = dialog.set_title("Choose the RSA key folder").set_directory(folder);
-                Box::new(move || dialog.pick_folder())
+                Box::new(move || dialog.pick_folder().into_iter().collect())
             }
         };
         let (sender, receiver) = mpsc::channel();
@@ -90,16 +102,18 @@ impl Dialogs {
 
     fn poll(&mut self, app: &mut App) {
         let Some((ask, receiver)) = self.open.take() else { return };
-        let path = match receiver.try_recv() {
+        let paths = match receiver.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
                 self.open = Some((ask, receiver));
                 return;
             }
-            Ok(Some(path)) => path,
-            _ => return,
+            Ok(paths) => paths,
+            Err(_) => return,
         };
+        let Some(path) = paths.first().cloned() else { return };
         match ask {
-            Ask::Input => app.use_file(&path),
+            Ask::Input => app.use_paths(paths),
+            Ask::OutputFolder => app.use_output_folder(Some(&path)),
             Ask::Output => app.use_output(&path),
             Ask::RsaKey => app.use_rsa_file(&path),
             Ask::RsaFolder { then_new_pair } => match app.set_rsa_folder(&path) {
@@ -117,7 +131,7 @@ impl Dialogs {
 
 pub struct View {
     app: App,
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
     ux: Ux,
     title: TitleBar,
     rail: Rail,
@@ -130,12 +144,12 @@ pub struct View {
 
 impl View {
     /// `file` is chosen once the terminal has said hello.
-    pub fn new(app: App, wake: Wake, file: Option<PathBuf>) -> Self {
+    pub fn new(app: App, wake: Wake, files: Vec<PathBuf>) -> Self {
         View {
             ux: Ux { reliefs: Default::default(), motion: app.motion, launch: Some(0.0) },
             mode: app.ui_mode,
             app,
-            file,
+            files,
             title: TitleBar::new(),
             rail: Rail::default(),
             console: Console::default(),
@@ -152,8 +166,9 @@ impl View {
         if *launch >= LAUNCH || !self.ux.motion {
             self.ux.launch = None;
             self.app.welcome();
-            if let Some(file) = self.file.take() {
-                self.app.use_file(&file);
+            let files = std::mem::take(&mut self.files);
+            if !files.is_empty() {
+                self.app.use_paths(files);
             }
             ctx.memory_mut(|m| m.request_focus(prompt_id()));
         }
@@ -167,7 +182,7 @@ impl View {
             self.dialogs.open(Ask::Input, app);
         }
         for (key, op) in [(Key::E, Op::Encrypt), (Key::D, Op::Decrypt)] {
-            if pressed(key) && app.job.is_none() && app.input.is_some() {
+            if pressed(key) && !app.busy() && app.has_input() {
                 app.ui_mode = UiMode::Gui;
                 app.panel_start(op);
             }
@@ -183,14 +198,14 @@ impl View {
     fn dropped(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         let app = &mut self.app;
-        match paths.iter().find(|p| p.is_file()) {
-            Some(file) if app.ui_mode == UiMode::Gui => app.use_file(file),
-            _ if !paths.is_empty() => {
+        match app.ui_mode {
+            _ if paths.is_empty() => {}
+            UiMode::Gui => app.use_paths(paths),
+            UiMode::Terminal => {
                 let words: Vec<_> = paths.iter().map(|p| quote(&p.to_string_lossy())).collect();
                 app.prompt.insert(&(words.join(" ") + " "));
                 ctx.memory_mut(|m| m.request_focus(prompt_id()));
             }
-            _ => {}
         }
     }
 

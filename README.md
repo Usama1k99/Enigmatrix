@@ -9,6 +9,7 @@ were made with `--format 1`.
 ## Features
 
 - **Fast.** It encrypts about 1 GB per second on one core, and uses as many cores as you allow. Many files share one pool of threads.
+  [Benchmarks](docs/BENCHMARKS.md)
 - **Small footprint.** Memory use doesn't grow with the size of the file.
 - **Notices mistakes.** A wrong key or a damaged file gives an error instead of garbage.
 - **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
@@ -29,7 +30,7 @@ This makes two programs in `target/release`:
 
 | Program | What it is |
 | --- | --- |
-| `Enigmatrix` | The app. `Enigmatrix <file>` opens with that file chosen. It needs OpenGL 2.0 or newer. |
+| `Enigmatrix` | The app. `Enigmatrix <file or folder>…` opens with those chosen. It needs OpenGL 2.0 or newer. |
 | `enigmatrix-cli` | The command line, for scripts and other programs. Run it with `--help` for its options. |
 
 To build the Windows programs on Linux, install `mingw-w64`, then:
@@ -42,12 +43,16 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## Use
 
 In the panel, choose a file, type or generate a key, and press **Encrypt** or **Decrypt**.
+Choose or drop several files or a folder to do them all in one go. Each result goes next to its file, or into a
+folder you pick, and never replaces a file.
 To use an RSA key, press **Choose key…** and pick its file, or set a folder to list all its keys.
 In the terminal, start with `help`. Some examples:
 
 ```text
 encrypt video.mp4 video.emx "my key"
 decrypt video.emx video.mp4 "my key"
+encrypt photos vault "my key" --recursive
+decrypt *.emx . "my key"
 benchmark 4
 ```
 

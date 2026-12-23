@@ -27,16 +27,40 @@ impl End {
     }
 }
 
+/// How far a job with many files is.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Files {
+    pub count: usize,
+    pub done: usize,
+    pub failed: usize,
+    /// The file being worked on, and how much of it is done.
+    pub name: String,
+    pub share: f32,
+}
+
 /// The side of a job its thread sees.
 #[derive(Default)]
 pub struct Reporter {
     done: AtomicU64,
     total: AtomicU64,
     cancelled: AtomicBool,
+    files: Mutex<Option<Files>>,
     note: Mutex<Option<String>>,
 }
 
 impl Reporter {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    /// For many files: how far all of them are together, and which one is next.
+    pub fn show(&self, done: u64, total: u64, files: Files) {
+        let mut shown = self.files.lock().unwrap();
+        self.total.store(total, Relaxed);
+        self.done.store(done, Relaxed);
+        *shown = Some(files);
+    }
+
     pub fn note(&self, text: String) {
         *self.note.lock().unwrap() = Some(text);
     }
@@ -83,6 +107,10 @@ impl Job {
 
     pub fn progress(&self) -> (u64, u64) {
         (self.reporter.done.load(Relaxed), self.reporter.total.load(Relaxed))
+    }
+
+    pub fn files(&self) -> Option<Files> {
+        self.reporter.files.lock().unwrap().clone()
     }
 
     pub fn cancel(&self) {

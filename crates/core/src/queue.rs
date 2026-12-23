@@ -976,6 +976,11 @@ mod tests {
         result.into_inner().unwrap().unwrap()
     }
 
+    /// Antivirus programs make copies that are gone within a millisecond, but still listed.
+    fn files_in(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().filter(|f| f.as_ref().unwrap().path().exists()).count()
+    }
+
     #[test]
     fn wrong_passwords_and_damage() {
         let dir = folder("damage");
@@ -1044,7 +1049,7 @@ mod tests {
             assert!(saved.len() == 3 * BLOCK_SIZE && saved[..2 * BLOCK_SIZE] == data[..2 * BLOCK_SIZE]);
             fs::write(&out, b"finished earlier").unwrap();
         }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4, "no temporary files");
+        assert_eq!(files_in(&dir), 4, "no temporary files");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1078,7 +1083,7 @@ mod tests {
             assert_eq!(results[&cancelled], Err("cancelled"));
             assert_eq!(results[&waiting], Err("cancelled"));
             assert_eq!(results[&missing], Err("io"));
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "only the input and the good output");
+            assert_eq!(files_in(&dir), 2, "only the input and the good output");
         }
         fs::remove_dir_all(dir).unwrap();
     }

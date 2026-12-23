@@ -1,6 +1,6 @@
 # File format 2: design
 
-**Status: implemented on the `core-engine` branch, not released yet.** The exact format is in
+**Status: in use since version 4.0.0.** The exact format is in
 [Encryption Algorithm](../Encryption%20Algorithm.md), and [a simpler explanation](../Encryption%20Algorithm%20Explained.md)
 is next to it. This is about the decisions. [What changed](#what-changed-since-the-first-design) since the first design is at the end.
 

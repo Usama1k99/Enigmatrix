@@ -63,10 +63,14 @@ pub fn file_name(path: &Path) -> String {
 
 /// `path`, or `path (1)`, `path (2)`… if it's taken.
 pub fn free(path: PathBuf) -> PathBuf {
-    if !path.exists() {
+    free_where(path, Path::exists)
+}
+
+pub fn free_where(path: PathBuf, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(&path) {
         return path;
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (1..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+    (1..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !taken(p)).unwrap()
 }

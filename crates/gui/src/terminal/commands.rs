@@ -1,15 +1,17 @@
 //! Every terminal command: its table entry and what it does.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use enigmatrix_core::{Format, VERSION};
 use serde_json::{Map, Value as Json};
+use zeroize::Zeroizing;
 
 use super::parser::{Parsed, Value};
 use super::registry::{self, Arg, CATEGORIES, Command, Flag, Kind};
 use super::runner::CommandError;
 use super::screen::Style::{self, Amber, Dim, Head, Muted, Path as PathStyle, Plain, Success};
 use crate::app::{App, WindowRequest};
+use crate::bulk::{Bulk, Search, count, has_wildcard};
 use crate::paths;
 use crate::platform;
 use crate::services::{How, Op, Plan, check_pair_name, find_key};
@@ -20,6 +22,7 @@ pub const BANNER: &str = include_str!("../../assets/banner.txt");
 type Done = Result<(), CommandError>;
 
 const YES: Flag = Flag::switch("yes", &["y"], "Skip the confirmation");
+const RECURSIVE: Flag = Flag::switch("recursive", &["r"], "With a folder: the folders inside it too");
 const ENCRYPT_FLAGS: &[Flag] = &[
     Flag {
         name: "format",
@@ -28,9 +31,10 @@ const ENCRYPT_FLAGS: &[Flag] = &[
         help: "1 makes a file that versions up to 3.2 can open",
         ..Flag::DEFAULT
     },
+    RECURSIVE,
     YES,
 ];
-const DECRYPT_FLAGS: &[Flag] = &[Flag::switch("force", &[], "Save what's left of a damaged file"), YES];
+const DECRYPT_FLAGS: &[Flag] = &[Flag::switch("force", &[], "Save what's left of a damaged file"), RECURSIVE, YES];
 const WINDOW_CHOICES: &[&str] = &["fullscreen", "maximize", "normal", "small"];
 
 const fn path_arg(name: &'static str, help: &'static str) -> Arg {
@@ -64,10 +68,10 @@ pub static COMMANDS: &[Command] = &[
         name: "encrypt",
         aliases: &["enc"],
         category: "encryption",
-        summary: "Encrypt a file",
+        summary: "Encrypt a file, or many at once",
         args: &[
-            path_arg("input", "File to encrypt"),
-            path_arg("output", "Where to save the encrypted file"),
+            path_arg("input", "File to encrypt, or a folder or pattern like *.jpg for many"),
+            path_arg("output", "Where to save the encrypted file, or a folder for many"),
             Arg {
                 name: "key",
                 flag: true,
@@ -78,8 +82,14 @@ pub static COMMANDS: &[Command] = &[
             Arg { required: false, ..path_arg("rsa", "Public RSA key in your RSA folder (optional)") },
         ],
         flags: ENCRYPT_FLAGS,
-        details: "Paths are relative to the current folder (see cwd and cd).",
-        examples: &["encrypt report.pdf report.pdf.emx \"my key\"", "encrypt a.zip a.emx --rsa work_public.pem"],
+        details: "Paths are relative to the current folder (see cwd and cd).\n\
+                  With many files, encrypted ones are skipped and nothing is ever replaced.",
+        examples: &[
+            "encrypt report.pdf report.pdf.emx \"my key\"",
+            "encrypt photos vault \"my key\" --recursive",
+            "encrypt *.jpg . \"my key\"",
+            "encrypt a.zip a.emx --rsa work_public.pem",
+        ],
         run: |app, a| crypto(app, Op::Encrypt, a),
         ..Command::DEFAULT
     },
@@ -87,10 +97,10 @@ pub static COMMANDS: &[Command] = &[
         name: "decrypt",
         aliases: &["dec"],
         category: "encryption",
-        summary: "Decrypt a file made by Enigmatrix",
+        summary: "Decrypt files made by Enigmatrix",
         args: &[
-            path_arg("input", "Encrypted file"),
-            path_arg("output", "Where to save the decrypted file"),
+            path_arg("input", "Encrypted file, or a folder or pattern like *.emx for many"),
+            path_arg("output", "Where to save the decrypted file, or a folder for many"),
             Arg { name: "key", flag: true, secret: true, help: "The key it was encrypted with", ..Arg::DEFAULT },
             Arg { required: false, ..path_arg("rsa", "Private RSA key, if it was encrypted with RSA") },
         ],
@@ -99,6 +109,7 @@ pub static COMMANDS: &[Command] = &[
                   Without --rsa, the key selected in the side panel is used.",
         examples: &[
             "decrypt report.pdf.emx report.pdf \"my key\"",
+            "decrypt vault photos \"my key\" --recursive",
             "decrypt --input a.emx --output a.zip --rsa work_private.pem",
         ],
         run: |app, a| crypto(app, Op::Decrypt, a),
@@ -585,6 +596,9 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     let key = a.text("key").unwrap_or_default();
     let format = if a.text("format") == Some("1") { Format::V1 } else { Format::V2 };
     let how = How { format, force: a.on("force") };
+    if !input.is_file() && (input.is_dir() || has_wildcard(&input)) {
+        return crypto_many(app, op, input, output, key, rsa, how, a);
+    }
     let plan = Plan::new(&app.settings, op, Some(&input), Some(&output), key, rsa.as_deref(), how)?;
     if a.on("yes") {
         run_plan(app, plan);
@@ -596,6 +610,51 @@ fn crypto(app: &mut App, op: Op, a: &Parsed) -> Done {
     }
     app.screen.table(&rows, 2);
     app.ask(&format!("{} this file?", op.verb()), move |app| run_plan(app, plan));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crypto_many(
+    app: &mut App,
+    op: Op,
+    input: PathBuf,
+    output: PathBuf,
+    key: &str,
+    rsa: Option<String>,
+    how: How,
+    a: &Parsed,
+) -> Done {
+    let (folder, pattern) = if input.is_dir() {
+        (input, None)
+    } else {
+        let folder = input.parent().unwrap_or(Path::new("")).to_path_buf();
+        if has_wildcard(&folder) {
+            return Err(CommandError::new("* and ? only work in the last part of a path"));
+        }
+        if !folder.is_dir() {
+            return Err(CommandError::new(format!("No such folder: \"{}\"", folder.display())));
+        }
+        (folder, Some(paths::file_name(&input)))
+    };
+    let (yes, key) = (a.on("yes"), Zeroizing::new(key.to_owned()));
+    // Results of an earlier run in a folder of their own aren't input.
+    let search = Search { sources: vec![folder], pattern, recursive: a.on("recursive"), except: Some(output.clone()) };
+    app.screen.muted("Looking for files…");
+    app.look(search, move |app, found| {
+        let bulk = found
+            .map_err(CommandError::new)
+            .and_then(|items| Ok(Bulk::new(&app.settings, op, &items, Some(&output), &key, rsa.as_deref(), how)?));
+        let bulk = match bulk {
+            Ok(bulk) => bulk,
+            Err(e) => return app.screen.error(e.message),
+        };
+        if yes {
+            return app.run_bulk(bulk, |_, _| {});
+        }
+        app.screen.table(&bulk.rows(), 2);
+        let question = format!("{} {}?", op.verb(), count(bulk.len()));
+        app.ask(&question, move |app| app.run_bulk(bulk, |_, _| {}));
+    });
     Ok(())
 }
 

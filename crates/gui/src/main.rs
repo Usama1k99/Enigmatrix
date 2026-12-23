@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bulk;
 mod jobs;
 mod paths;
 mod platform;
@@ -54,8 +55,8 @@ fn main() -> eframe::Result {
                 // Asking for it before the window exists leaves it at its normal size.
                 app.window.push(WindowRequest::Mode(WindowMode::Fullscreen));
             }
-            let file = std::env::args_os().nth(1).map(PathBuf::from);
-            Ok(Box::new(ui::View::new(app, wake, file)))
+            let files = std::env::args_os().skip(1).map(PathBuf::from).collect();
+            Ok(Box::new(ui::View::new(app, wake, files)))
         }),
     )
 }

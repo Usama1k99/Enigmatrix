@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
-## [Unreleased]
+## [4.0.0] - 2026-12-23
 
 **A new file format: safer, faster, and without padding.** Older files still decrypt. Older versions can't open the new
 ones, and say so; use `--format 1` for files that they have to open.
@@ -22,6 +22,7 @@ ones, and say so; use `--format 1` for files that they have to open.
 * `--force` saves what's left of a damaged file.
 * `--format 1` encrypts into the old format.
 * Python raises `WrongPassword` and `Damaged`, and the errors in browsers have a `code`.
+* All of this also works for many files at once in the app: `--format`, `--force`, and RSA keys without a password. Damaged files are listed, and never encrypted again by mistake.
 
 ### Changed
 
@@ -34,14 +35,18 @@ ones, and say so; use `--format 1` for files that they have to open.
 * **RSA files no longer hold your password**, but a random key. Encrypting with an RSA key needs no password any more.
 * `--max-memory` can't go below about 24 MB.
 * Rust library: `decrypt_file` returns an `Outcome`, and `FileCipher` replaces `frame`, `unframe` and `Secret::cipher`.
+* The app's icon is sharp at every size.
 * `info --json` also gives the `format` and `block_size`.
 
 ## [3.2.0] - 2026-12-23
 
-A faster engine on Windows, many files at once, and a new title bar in the app. The file format is unchanged.
+A faster engine on Windows, many files at once in the app and on the command line, and a new title bar. The file format is unchanged.
 
 ### Added
 
+* **Encrypt or decrypt many files at once** in the app. Choose or drop several files or whole folders in the panel, or give the terminal a folder or a pattern: `encrypt photos vault "my key" --recursive`, `decrypt *.enx . "my key"`.
+* Two progress bars for them: one for the current file and one for all files. Both stay on the same lines from the first file to the last.
+* With many files nothing is ever replaced, files that don't need the work are skipped, and one that fails doesn't stop the others. After cancelling, finished files stay.
 * **Many files in one process** with `enigmatrix-cli batch`, sharing threads and memory. Files can be added and cancelled while it runs, and each reports its own progress and result. `Queue` does the same in the Rust library.
 * **Change the number of threads while it runs**, also for a single file, with `--commands`.
 * `--max-memory` limits the memory used.

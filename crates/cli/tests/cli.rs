@@ -111,7 +111,9 @@ fn finished<'a>(events: &'a [Value], id: &str) -> &'a Value {
 }
 
 fn names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    // Antivirus programs make copies that are gone within a millisecond, but still listed.
+    let files = fs::read_dir(dir).unwrap().map(Result::unwrap).filter(|f| f.path().exists());
+    let mut names: Vec<_> = files.map(|f| f.file_name().into_string().unwrap()).collect();
     names.sort();
     names
 }

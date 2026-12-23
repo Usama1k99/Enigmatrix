@@ -194,7 +194,7 @@ fn explain(error: &core::Error, forced: bool) -> String {
     }
 }
 
-fn check_key(key: &str) -> Result<(), Problem> {
+pub fn check_key(key: &str) -> Result<(), Problem> {
     let problem = match key {
         "" => format!("Enter a key (at least {MIN_KEY_LEN} characters)"),
         "<key>" => "Replace <key> with your key".into(),
@@ -254,7 +254,7 @@ pub fn find_key<'a>(keys: &'a [RsaKey], name: &str) -> Option<&'a RsaKey> {
         .or_else(|| keys.iter().find(|k| matches(&k.file.to_lowercase(), &lower)))
 }
 
-fn rsa_path(settings: &Settings, name: &str, op: Op) -> Result<PathBuf, Problem> {
+pub fn rsa_path(settings: &Settings, name: &str, op: Op) -> Result<PathBuf, Problem> {
     let path = if Path::new(name).is_absolute() {
         PathBuf::from(name)
     } else {
@@ -296,24 +296,31 @@ pub fn check_pair_name(name: &str) -> Result<(), Problem> {
 
 // -- names and numbers ------------------------------------------------------
 
+/// Whether it's named like an encrypted file. Versions up to 3.2 named them .enx.
+pub fn has_encrypted_name(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("enx") || e.eq_ignore_ascii_case("emx"))
+}
+
 /// Where the result goes unless the user chooses: next to the input, never over a file.
 pub fn suggest_output(input: &Path, op: Op) -> PathBuf {
-    // Versions up to 3.2 named them .enx.
-    let encrypted_ext =
-        |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("enx") || e.eq_ignore_ascii_case("emx"));
-    paths::free(match op {
+    paths::free(output_name(input, op))
+}
+
+/// The same, whether or not that name is free.
+pub fn output_name(input: &Path, op: Op) -> PathBuf {
+    match op {
         Op::Encrypt => {
             let mut name = input.as_os_str().to_owned();
             name.push(".emx");
             name.into()
         }
-        Op::Decrypt if encrypted_ext(input) => input.with_extension(""),
+        Op::Decrypt if has_encrypted_name(input) => input.with_extension(""),
         Op::Decrypt => {
             let stem = input.file_stem().unwrap_or_default().to_string_lossy();
             let ext = input.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
             input.with_file_name(format!("{stem} (decrypted){ext}"))
         }
-    })
+    }
 }
 
 pub fn readable_size(bytes: u64) -> String {
