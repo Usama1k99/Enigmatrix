@@ -90,8 +90,9 @@ const [privateKey, publicKey] = wasm_bindgen.generateKeypair(4096);
 
 ### Encryptify
 
-Encryptify keeps its own JavaScript engine. It writes the same files and was faster than this module in our test
-(100 and 38 MB/s per worker). The module would also need a looser content security policy.
+Encryptify uses its own JavaScript engine, which writes the same files. In our test, this module was about 2.6 times
+faster (100 against 38 MB/s per worker). A page with a content security policy needs `'wasm-unsafe-eval'` in
+`script-src` to run WebAssembly.
 
 ## Command line
 
