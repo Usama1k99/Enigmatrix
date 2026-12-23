@@ -8,6 +8,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [3.0.0] - 2026-12-23
+
+Rewritten in Rust. Files encrypted with 2.7.0 decrypt exactly as before.
+
+### Fixed
+
+* **Data loss when decrypting some files**
+  Files whose size is an exact multiple of 1 MiB lost their last 1 MiB when decrypted. The encrypted files were always fine, so decrypting them again with this version gives the whole file.
+
+* **Keys in the saved command history**
+  Commands that were queued, or that had a mistake in them, were saved in `config.json` with the key readable. Keys are now replaced with `<key>`, or the command isn't saved. If you used the terminal before, check `command_history` in your old `config.json`.
+
+* **Videos mistaken for encrypted files**
+  Any file starting with a 0 or 1 byte, such as most MP4s, was taken for an encrypted one. The whole header and the size are now checked.
+
+### Added
+
+* **Engine library** (`crates/core`) for other Rust projects, with a Python module, a WebAssembly module and a command line. See `docs/INTEGRATION.md`.
+* Encryption, decryption and benchmarks can be cancelled, from the panel or with Ctrl+C.
+* `Enigmatrix <file>` opens the app with that file chosen.
+
+### Changed
+
+* Encryption and decryption are many times faster and use half the memory or less.
+* The app is one program of a few megabytes. Python and Qt are no longer needed.
+* Output is written to a temporary file and renamed when complete, so a failed or cancelled run leaves no partial file and doesn't damage an existing one.
+* Benchmarks are saved under a new name in `config.json`, because the old times no longer apply. All other settings carry over.
+* Private RSA keys are saved readable only by you on Linux and macOS.
+
+### Removed
+
+* The Python application.
+
+---
 ## [2.7.0] - 2026-02-01
 
 ### Fixed

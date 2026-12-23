@@ -1,0 +1,368 @@
+//! The app end to end, without a window.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use enigmatrix_core as core;
+use serde_json::json;
+
+use crate::app::{App, MeterState, WindowRequest};
+use crate::services::{Field, Op, readable_size, readable_time, suggest_output};
+use crate::settings::{Settings, UiMode, WindowMode};
+
+struct Bench {
+    app: App,
+    dir: PathBuf,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl std::ops::Deref for Bench {
+    type Target = App;
+    fn deref(&self) -> &App {
+        &self.app
+    }
+}
+impl std::ops::DerefMut for Bench {
+    fn deref_mut(&mut self) -> &mut App {
+        &mut self.app
+    }
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("enigmatrix-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = json!({
+            "rsa_directory": null,
+            "preferences": {"cores": 2, "window_mode": "normal", "ui_mode": "gui", "motion": false},
+            "benchmarks": {"2": 20.0},
+            "benchmark_times": {"2": 0.2},
+            "command_history": [],
+            "something_else": 7,
+        });
+        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let settings = Settings::load(dir.join("config.json"));
+        Bench { app: App::new(settings, dir.clone(), Arc::new(|| {})), dir }
+    }
+
+    fn wait(&mut self) {
+        let started = Instant::now();
+        loop {
+            self.app.poll();
+            if self.app.job.is_none() {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(120), "stuck");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Run a line and return what it printed.
+    fn run(&mut self, line: &str) -> String {
+        let before = self.app.screen.lines.len();
+        self.app.submit(line);
+        self.wait();
+        let lines = &self.app.screen.lines;
+        lines[before.min(lines.len())..].iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn plain(&self) -> Vec<u8> {
+        let data: Vec<u8> =
+            (0..3 * (1 << 20) + 12345u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 23) as u8).collect();
+        fs::write(self.dir.join("plain.bin"), &data).unwrap();
+        data
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        fs::read(self.dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}\n{}", self.app.screen.text()))
+    }
+}
+
+#[test]
+fn help_and_basics() {
+    let mut b = Bench::new("basics");
+    assert!(b.run("help").contains("Encryption"));
+    assert!(b.run("help encrypt").contains("usage  encrypt <input> <output> <key> [rsa]"));
+    assert!(b.run("help misc").contains("ascii-art"));
+    assert!(b.run("2**10").contains("1024"));
+    assert!(b.run("1/0").contains("Division by zero"));
+    assert!(b.run("encyrpt a b c").contains("Did you mean \"encrypt\""));
+    assert!(b.run("say Hello, World!").contains("Hello, World!"));
+    assert!(b.run("encrypt a").contains("missing <output>, <key>"));
+    assert!(b.run("test a --b c").contains("\"b\": \"c\""));
+    assert!(b.run("aliases enc").contains("encrypt | enc"));
+    b.run("m --terminal");
+    assert_eq!(b.ui_mode, UiMode::Terminal);
+    b.run("mode --ui small");
+    assert_eq!(b.ui_mode, UiMode::Gui);
+    assert!(matches!(b.window.pop(), Some(WindowRequest::Mode(WindowMode::Small))));
+    assert!(b.run("mode sideways").contains("Unknown mode: sideways"));
+    b.run("exit");
+    assert!(matches!(b.window.pop(), Some(WindowRequest::Close)));
+}
+
+#[test]
+fn folders() {
+    let mut b = Bench::new("folders");
+    fs::create_dir_all(b.dir.join("one/two/three/four")).unwrap();
+    fs::write(b.dir.join("one/file.txt"), "").unwrap();
+    let start = b.cwd.clone();
+    b.run("cd one/two/..");
+    assert_eq!(b.cwd, start.join("one"));
+    b.run("cd -");
+    assert_eq!(b.cwd, start);
+    assert!(b.run("cd nowhere").contains("No such folder: \"nowhere\""));
+    let tree = b.run("tree one --depth 2");
+    assert!(tree.contains("├── file.txt\n└── two/\n    └── three/\n        └── (More items hidden...)"), "{tree}");
+}
+
+#[test]
+fn round_trip_matches_the_core() {
+    let mut b = Bench::new("round-trip");
+    let data = b.plain();
+    b.run("encrypt plain.bin out.enx \"secret key\" -y");
+    let expected = core::encrypt_bytes(data.clone(), b"secret key", None, 2).unwrap();
+    assert!(b.read("out.enx") == expected, "differs from the core");
+    b.run("decrypt out.enx back.bin \"secret key\" -y");
+    assert!(b.read("back.bin") == data);
+    let saved = fs::read_to_string(b.dir.join("config.json")).unwrap();
+    assert!(saved.contains("<key>") && !saved.contains("secret key"));
+}
+
+#[test]
+fn keys_stay_out_of_the_saved_history() {
+    let mut b = Bench::new("history");
+    b.plain();
+    b.run("encrypt my file.bin out.enx hunter22 --oops");
+    b.run("encyrpt plain.bin out.enx hunter22");
+    b.submit("encrypt plain.bin a.enx hunter22 -y");
+    b.submit("encrypt plain.bin b.enx hunter22 -y");
+    let shown = b.screen.text();
+    assert!(shown.contains("Queued: encrypt plain.bin b.enx <key> -y"), "{shown}");
+    b.wait();
+    assert!(b.dir.join("b.enx").exists());
+    // Still there to fix and retry.
+    assert!(b.history.entries.iter().any(|e| e.contains("--oops")));
+    let saved = fs::read_to_string(b.dir.join("config.json")).unwrap();
+    assert!(!saved.contains("hunter22"), "{saved}");
+}
+
+#[test]
+fn questions() {
+    let mut b = Bench::new("questions");
+    b.plain();
+    assert!(b.run("encrypt plain.bin out.enx \"secret key\"").contains("Encrypt this file? (y/n)"));
+    assert!(b.question.is_some());
+    assert!(b.run("what").contains("Type y to continue"));
+    assert!(b.run("n").contains("Operation cancelled."));
+    assert!(b.question.is_none() && !b.dir.join("out.enx").exists());
+    b.run("encrypt plain.bin out.enx \"secret key\"");
+    b.run("y");
+    assert!(b.dir.join("out.enx").exists());
+    assert!(b.run("encrypt plain.bin out.enx \"secret key\"").contains("already exists and will be replaced"));
+    b.cancel_question();
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let mut b = Bench::new("mistakes");
+    b.plain();
+    for (line, message) in [
+        ("encrypt nope.bin out.enx secret -y", "No such file"),
+        ("encrypt plain.bin no/out.enx secret -y", "No such folder"),
+        ("encrypt plain.bin ./plain.bin secret -y", "can't be the same file"),
+        ("encrypt plain.bin out.enx abc -y", "Use at least 4 characters"),
+        ("encrypt plain.bin out.enx <key> -y", "Replace <key> with your key"),
+        ("decrypt plain.bin out.bin secret -y", "wasn't encrypted with Enigmatrix"),
+        ("encrypt plain.bin out.enx secret nope -y", "RSA folder doesn't exist"),
+        ("prefer --cores 0", "Core count must be between"),
+        ("rsa new x", "Choose a folder for RSA keys first"),
+    ] {
+        let out = b.run(line);
+        assert!(out.contains(message), "{line}: {out}");
+    }
+}
+
+#[test]
+fn rsa_round_trip() {
+    let mut b = Bench::new("rsa");
+    let data = b.plain();
+    // Ready-made keys: generating 4096 bits is covered by the core's own tests.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures");
+    fs::create_dir(b.dir.join("keys")).unwrap();
+    for kind in ["public", "private"] {
+        fs::copy(fixtures.join(format!("TEST_ONLY_{kind}.pem")), b.dir.join(format!("keys/t_{kind}.pem"))).unwrap();
+    }
+    let listed = b.run("rsa dir keys");
+    assert!(listed.contains("prv  t_private.pem") && listed.contains("pub  t_public.pem"), "{listed}");
+    b.run("encrypt plain.bin rsa.enx \"k3y!\" t_public -y");
+    let refused = b.run("decrypt rsa.enx back.bin k3y! -y");
+    assert!(refused.contains("Choose its private key"), "{refused}");
+    let refused = b.run("decrypt rsa.enx back.bin --rsa t_public.pem -y");
+    assert!(refused.contains("Decrypting needs a private key"), "{refused}");
+    b.run("decrypt rsa.enx back.bin --rsa t_private.pem -y");
+    assert!(b.read("back.bin") == data);
+    // The key chosen in the panel is used when none is given.
+    b.run("rsa use t_private");
+    b.run("decrypt rsa.enx again.bin -y");
+    assert!(b.read("again.bin") == data);
+    // Replacing a pair is only ever done after asking.
+    assert!(b.run("rsa new t").contains("already exists. Replace it?"));
+    b.cancel_question();
+}
+
+#[test]
+fn panel_flow() {
+    let mut b = Bench::new("panel");
+    let data = b.plain();
+    b.panel_start(Op::Encrypt);
+    assert_eq!(b.panel.problem(Field::File), Some("Choose a file first"));
+    let input = b.dir.join("plain.bin");
+    b.use_file(&input);
+    assert_eq!(b.output, Some(b.dir.join("plain.bin.enx")));
+    *b.panel.key = "ab".into();
+    b.panel_start(Op::Encrypt);
+    assert_eq!(b.panel.problem(Field::Key), Some("Use at least 4 characters"));
+    b.panel_generate_key();
+    let key = b.panel.key.to_string();
+    assert_eq!(key.len(), 24);
+    b.panel_start(Op::Encrypt);
+    assert!(b.panel.plan.is_some());
+    b.panel_run();
+    b.wait();
+    let encrypted = b.dir.join("plain.bin.enx");
+    assert!(b.read("plain.bin.enx") == core::encrypt_bytes(data.clone(), key.as_bytes(), None, 2).unwrap());
+    let meter = b.meter.as_ref().unwrap();
+    assert_eq!((meter.state, meter.share), (MeterState::Done, 1.0));
+    assert_eq!(b.toast.as_ref().unwrap().folder, Some(b.dir.clone()));
+    // The next run won't overwrite it, and the encrypted file is recognised.
+    assert_eq!(b.output, Some(b.dir.join("plain.bin (1).enx")));
+    b.use_file(&encrypted);
+    assert_eq!(b.input.as_ref().unwrap().likely_op(), Op::Decrypt);
+    b.panel_start(Op::Decrypt);
+    let output = b.panel.plan.as_ref().unwrap().output.clone();
+    assert_eq!(output, b.dir.join("plain (1).bin"));
+    b.panel_run();
+    b.wait();
+    assert!(fs::read(output).unwrap() == data);
+    b.panel_reset();
+    assert!(b.input.is_none() && b.panel.key.is_empty());
+}
+
+#[test]
+fn cancelling_leaves_nothing_behind() {
+    let mut b = Bench::new("cancel");
+    let big = fs::File::create(b.dir.join("big.bin")).unwrap();
+    big.set_len(2 << 30).unwrap();
+    b.submit("encrypt big.bin big.enx secret -y");
+    std::thread::sleep(Duration::from_millis(50));
+    b.cancel_job();
+    b.wait();
+    assert!(b.screen.text().contains("Cancelled. No output"), "{}", b.screen.text());
+    b.submit("encrypt big.bin big.enx secret -y");
+    std::thread::sleep(Duration::from_millis(50));
+    b.shut_down();
+    let mut left: Vec<_> = fs::read_dir(&b.dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, ["big.bin", "config.json"]);
+}
+
+#[test]
+fn preferences_and_benchmark() {
+    let mut b = Bench::new("prefs");
+    assert_eq!(b.settings.benchmark(2), Some(0.2), "old Python timings must not be used");
+    let out = b.run("benchmark 1");
+    assert!(out.contains("Saved benchmark for 1 cores."), "{out}");
+    let one = b.settings.benchmark(1).unwrap();
+    assert!(one > 0.0);
+    b.run("prefer terminal maximize 1");
+    b.run("motion on");
+    let again = Settings::load(b.dir.join("config.json"));
+    assert_eq!((again.ui_mode(), again.window_mode(), again.cores()), (UiMode::Terminal, WindowMode::Maximize, 1));
+    assert!(again.motion());
+    let config: serde_json::Value = serde_json::from_slice(&b.read("config.json")).unwrap();
+    assert_eq!((&config["something_else"], &config["benchmarks"]["2"]), (&json!(7), &json!(20.0)));
+    b.run("prefer --default");
+    assert_eq!(b.ui_mode, UiMode::Gui);
+}
+
+#[test]
+fn damaged_settings_are_set_aside() {
+    let b = Bench::new("damaged");
+    fs::write(b.dir.join("config.json"), "{ not json").unwrap();
+    let settings = Settings::load(b.dir.join("config.json"));
+    assert_eq!(settings.ui_mode(), UiMode::Gui);
+    assert_eq!(b.read("config.json.bad"), b"{ not json");
+}
+
+#[test]
+fn tab_completion() {
+    let mut b = Bench::new("tab");
+    fs::create_dir(b.dir.join("My Files")).unwrap();
+    fs::write(b.dir.join("My Files/a.txt"), "").unwrap();
+    fs::write(b.dir.join("notes.txt"), "").unwrap();
+    let mut tab = |text: &str, times: usize| {
+        b.prompt.set_line(text.into());
+        (0..times).for_each(|_| b.prompt_complete(false));
+        b.prompt.text.clone()
+    };
+    assert_eq!(tab("encr", 1), "encrypt ");
+    assert_eq!(tab("tree --d", 1), "tree --depth ");
+    assert_eq!(tab("encrypt no", 1), "encrypt notes.txt ");
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(tab("cd my", 1), format!("cd \"My Files{sep}\""));
+    assert_eq!(tab("mode f", 1), "mode fullscreen ");
+    assert_eq!(tab("prefer --window m", 1), "prefer --window maximize ");
+    assert_eq!(tab("say no", 1), "say no");
+    // Several matches: fill what they share, then cycle in place.
+    let seen: Vec<String> = (1..5).map(|n| tab("e", n)).collect();
+    assert_eq!(seen, ["echo", "enc", "encrypt", "exit"]);
+}
+
+#[test]
+fn previews_and_search() {
+    let mut b = Bench::new("previews");
+    b.run("echo preview check");
+    b.plain();
+    b.run("encrypt plain.bin a.enx \"secret key\" -y");
+    let mut typed = |text: &str| {
+        b.prompt.text = text.into();
+        b.prompt.cursor = text.len();
+        b.prompt_edited(true);
+    };
+    typed("echo pre");
+    assert_eq!(b.prompt.ghost, "view check");
+    b.prompt_tab();
+    assert_eq!(b.prompt.text, "echo preview check");
+    // Recalling an encryption selects the masked key, ready to type over.
+    b.prompt.take();
+    b.prompt_older();
+    let (from, to) = b.prompt.moved.unwrap();
+    assert_eq!(&b.prompt.text[from..to], "<key>");
+    b.search_start();
+    b.prompt.text = "PREV".into();
+    b.prompt_edited(true);
+    assert_eq!(b.prompt.search.as_ref().unwrap().found.as_deref(), Some("echo preview check"));
+    b.search_end(true);
+    assert_eq!(b.prompt.text, "echo preview check");
+}
+
+#[test]
+fn names_and_numbers() {
+    assert_eq!(readable_size(1536), "1.50 KB");
+    assert_eq!(readable_time(0.4), "under a second");
+    assert_eq!(readable_time(125.2), "about 2 min 5 s");
+    let to = |name: &str, op| suggest_output(&PathBuf::from("/none").join(name), op).file_name().unwrap().to_owned();
+    assert_eq!(to("a.pdf", Op::Encrypt), "a.pdf.enx");
+    assert_eq!(to("a.pdf.enx", Op::Decrypt), "a.pdf");
+    assert_eq!(to("a.pdf.EMX", Op::Decrypt), "a.pdf");
+    assert_eq!(to("a.pdf", Op::Decrypt), "a (decrypted).pdf");
+}

@@ -1,56 +1,95 @@
-# Enigmatrix - The Ultimate Encryption Tool  
+# Enigmatrix
 
-## Overview  
-Enigmatrix is a high-performance encryption tool designed to provide secure and efficient file encryption. It features a custom encryption algorithm based on **1024×1024 key matrices, PRNG-driven transformations, and modular arithmetic operations**. The tool supports both **GUI and terminal-based** usage, ensuring flexibility for different user preferences.  
+A fast file encryption app with a graphical panel and a built-in retro terminal, written in Rust.
+The engine is a separate library, so other projects can use it too.
 
-## Features  
-- **Custom Encryption Algorithm** – Uses advanced key expansion, XOR operations, and modular arithmetic for strong encryption.  
-- **Multi-Threaded Processing** – Leverages parallel execution to optimize encryption and decryption speed.  
-- **Built-in Terminal** – A CLI-like interface within the application for executing commands.  
-- **RSA Key Support** – Allows encryption keys to be secured using RSA public-key cryptography.  
-- **Benchmarking & Performance Estimation** – Measures system performance and estimates encryption time before execution.  
-- **Progress Tracking** – Live progress bars for encryption, decryption, and benchmarking.  
-- **Flexible UI Modes** – Switch between GUI and terminal-based interaction as needed.  
+Files encrypted with Enigmatrix 2.7.0 decrypt exactly as before.
 
-## Installation  
+## Features
 
-### Main Requirements  
-- Python 3.1x
-- PyQt6  
-- NumPy  
-- Cryptography libraries (`pycryptodome` for RSA)
-- psutil
+- **Fast.** Several blocks are processed at once with AVX2 or AVX-512, on as many cores as you allow.
+- **Small footprint.** Memory use doesn't grow with the size of the file.
+- **Safe to interrupt.** Output appears only once it's complete. Cancelling leaves nothing behind.
+- **Panel and terminal.** Drop a file on the panel, or type commands with completion, history and search.
+- **RSA keys.** Lock a file with someone's public key so that only their private key opens it.
 
-### Setup  
-1. Clone the repository:  
-   `git clone https://github.com/Usama1k99/Enigmatrix.git` 
-2. Navigate into the directory:  
-   `cd Enigmatrix`  
-3. Install dependencies:  
-   `pip install -r requirements.txt`  
-4. Run the application:  
-   `python main.py`  
+## Install
 
-## How It Works  
+You need [Rust](https://rustup.rs) 1.95 or newer.
 
-### Encryption Process  
-1. **Key Expansion** – The user-provided key undergoes multi-stage deterministic expansion, generating **1024×1024 subkey matrices** using SHA-256, BLAKE2b, and PRNG-derived transformations.  
-2. **Block-Based Processing** – Files are processed in blocks, allowing parallel encryption for high efficiency.  
-3. **Cryptographic Transformations** – Each block undergoes **XOR operations, PRNG-driven swaps, and modular arithmetic transformations** to ensure strong encryption.  
-4. **Parallel Execution** – Encryption tasks are **distributed across multiple CPU cores** using threading.  
-5. **RSA Integration (Optional)** – If an RSA public key is provided, the encryption key is further encrypted for additional security.  
+```bash
+git clone https://github.com/Usama1k99/Enigmatrix.git
+cd Enigmatrix
+cargo build --release
+```
 
-### Decryption Process  
-The decryption process follows the **exact reverse of encryption**, using the same **PRNG sequences** and **transformation order** to restore the original file.  
+This makes two programs in `target/release`:
 
-## Configuration  
-Enigmatrix automatically adjusts settings to optimize performance. Configuration values are stored in `config.json`:  
-- **Benchmark Time** – The encryption speed is measured and stored during the first launch.  
-- **Default Core Usage** – The tool dynamically selects the optimal number of CPU cores.  
-- **UI Mode Selection** – Users can switch between terminal and GUI-based interactions.  
+| Program | What it is |
+| --- | --- |
+| `Enigmatrix` | The app. `Enigmatrix <file>` opens with that file chosen. It needs OpenGL 2.0 or newer. |
+| `enigmatrix-cli` | The command line, for scripts and other programs. Run it with `--help` for its options. |
 
-## Contributing  
-Contributions are welcome! Feel free to open issues or submit pull requests to improve the project.  
+To build the Windows programs on Linux, install `mingw-w64`, then:
 
-## License  
-This project is licensed under the [MIT License](LICENSE).  
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+## Use
+
+In the panel, choose a file, type or generate a key, and press **Encrypt** or **Decrypt**.
+In the terminal, start with `help`. Some examples:
+
+```text
+encrypt video.mp4 video.enx "my key"
+decrypt video.enx video.mp4 "my key"
+benchmark 4
+```
+
+| Shortcut | Does |
+| --- | --- |
+| Ctrl+O | Choose a file |
+| Ctrl+E, Ctrl+D | Encrypt, decrypt |
+| Ctrl+T | Show or hide the panel |
+| Ctrl+K | Go to the terminal prompt |
+| Tab, ↑, Ctrl+R | Complete, recall, search the history |
+| Ctrl+C | Copy the selection, or cancel what's running |
+
+Settings are in `config.json` next to the program, or in your user settings folder if that can't be written.
+Keys are never saved there: a command that has one is remembered as `<key>`.
+
+## Projects using the engine
+
+[Using the engine in other projects](docs/INTEGRATION.md) covers Rust, Python, browsers and the command line.
+
+| Folder | What it is |
+| --- | --- |
+| `crates/core` | The engine |
+| `crates/gui` | The app |
+| `crates/cli` | The command line |
+| `crates/python` | Python module |
+| `crates/wasm` | WebAssembly module |
+
+## Security
+
+The format is described in [Encryption Algorithm](Encryption%20Algorithm.md). It is a home-made cipher that
+hasn't been reviewed by cryptographers. In particular:
+
+- A wrong key isn't detected. It gives a file of noise.
+- Changes made to an encrypted file aren't detected either.
+- Every file encrypted with the same key uses the same subkeys. Use a different key for each file you care about.
+- Keys aren't slowed down against guessing, so use a long, random one. The panel can generate it.
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending one, run:
+
+```bash
+cargo test && cargo clippy --workspace --all-targets && cargo fmt --all --check
+```
+
+## License
+
+[MIT](LICENSE). The fonts in `crates/gui/assets/fonts` have [their own license](crates/gui/assets/fonts/OFL.txt).

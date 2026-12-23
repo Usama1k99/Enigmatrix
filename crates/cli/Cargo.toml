@@ -1,0 +1,17 @@
+[package]
+name = "enigmatrix-cli"
+description = "Encrypt and decrypt files with Enigmatrix from scripts and other programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "enigmatrix-cli"
+path = "src/main.rs"
+
+[dependencies]
+enigmatrix-core.workspace = true
+lexopt = "0.3"
+serde_json = "1"

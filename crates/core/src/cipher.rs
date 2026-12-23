@@ -1,0 +1,231 @@
+#[cfg(any(unix, windows))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use sha2::{Digest, Sha512};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::block::{Scratch, Transform, transforms};
+use crate::sha512::{Backend, MAX_LANES};
+use crate::{BLOCK_SIZE, Error, Header, MATRIX_SIZE, PrivateKey, Result};
+
+/// Gap between neighbouring subkeys in a workspace. An exact power of two would
+/// make every lane fight over the same cache sets.
+const KEY_STRIDE: usize = BLOCK_SIZE + 17 * 64;
+
+/// A key, ready to transform blocks.
+///
+/// Blocks are independent: block `i` of a file only needs the key and `i`, so
+/// any range can be processed on its own, in any order, on any thread.
+#[derive(Clone)]
+pub struct Cipher {
+    /// SHA-512 state after `primary_hash || key`; each block only adds its index.
+    prefix: Sha512,
+    key: Vec<u8>,
+    encrypt: Transform,
+    decrypt: Transform,
+    backend: Backend,
+}
+
+impl Drop for Cipher {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Encrypt,
+    Decrypt,
+}
+
+/// Per-thread buffers: one subkey per SIMD lane. Reuse it between calls.
+pub struct Workspace {
+    keys: Vec<u8>,
+    scratch: Box<Scratch>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.keys.zeroize();
+        self.scratch.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Workspace {}
+
+impl Cipher {
+    pub fn new(key: &[u8]) -> Self {
+        Self::with_backend(key, Backend::best())
+    }
+
+    fn with_backend(key: &[u8], backend: Backend) -> Self {
+        let primary = Sha512::digest(key);
+        let part = |i: usize| u128::from_be_bytes(primary[i * 16..][..16].try_into().unwrap());
+        let (encrypt, decrypt) = transforms(part(0) ^ part(2), part(1) ^ part(3));
+        Cipher {
+            prefix: Sha512::new().chain_update(primary).chain_update(key),
+            key: key.to_vec(),
+            encrypt,
+            decrypt,
+            backend,
+        }
+    }
+
+    /// Blocks worth handing to [`Cipher::process`] in one call.
+    pub fn batch(&self) -> usize {
+        self.backend.lanes()
+    }
+
+    /// Buffers for processing up to `blocks` blocks per call without slowing down.
+    pub fn workspace(&self, blocks: usize) -> Workspace {
+        let lanes = if blocks <= 1 { 1 } else { self.backend.lanes() };
+        Workspace {
+            keys: vec![0; (lanes - 1) * KEY_STRIDE + BLOCK_SIZE],
+            scratch: vec![0; 64 * MATRIX_SIZE].into_boxed_slice().try_into().unwrap(),
+        }
+    }
+
+    /// Transform whole blocks in place. `first` is the index of `data`'s first block.
+    ///
+    /// # Panics
+    /// If `data` isn't a multiple of [`BLOCK_SIZE`].
+    pub fn process(&self, direction: Direction, first: u64, data: &mut [u8], work: &mut Workspace) {
+        assert!(data.len().is_multiple_of(BLOCK_SIZE), "data must be whole blocks");
+        let count = data.len() / BLOCK_SIZE;
+        let mut blocks = data.chunks_exact_mut(BLOCK_SIZE);
+        self.each_subkey(first, count, work, |key, scratch| {
+            self.transform(direction).apply(blocks.next().unwrap(), key, scratch);
+            Ok(())
+        })
+        .expect("transforming can't fail");
+    }
+
+    /// Like [`Cipher::process`] on up to `threads` threads (0 uses every core).
+    pub fn process_parallel(&self, direction: Direction, first: u64, data: &mut [u8], threads: usize) {
+        assert!(data.len().is_multiple_of(BLOCK_SIZE), "data must be whole blocks");
+        let batch = self.batch() * BLOCK_SIZE;
+        let threads = thread_count(threads).min(data.len().div_ceil(batch));
+        if threads <= 1 {
+            return self.process(direction, first, data, &mut self.workspace(data.len() / BLOCK_SIZE));
+        }
+        // Hand out equal shares of whole batches.
+        let share = data.len().div_ceil(batch).div_ceil(threads) * batch;
+        std::thread::scope(|s| {
+            for (i, part) in data.chunks_mut(share).enumerate() {
+                let first = first + (i * share / BLOCK_SIZE) as u64;
+                s.spawn(move || self.process(direction, first, part, &mut self.workspace(usize::MAX)));
+            }
+        });
+    }
+
+    pub(crate) fn transform(&self, direction: Direction) -> &Transform {
+        match direction {
+            Direction::Encrypt => &self.encrypt,
+            Direction::Decrypt => &self.decrypt,
+        }
+    }
+
+    /// Call `use_key` with the subkey of each block in `first..first + count`, in order.
+    pub(crate) fn each_subkey(
+        &self,
+        first: u64,
+        count: usize,
+        work: &mut Workspace,
+        mut use_key: impl FnMut(&[u8], &mut Scratch) -> Result<()>,
+    ) -> Result<()> {
+        let lanes = (work.keys.len() - BLOCK_SIZE) / KEY_STRIDE + 1;
+        let backend = if lanes == self.backend.lanes() { self.backend } else { Backend::Scalar };
+        let mut done = 0;
+        while done < count {
+            let n = (count - done).min(backend.lanes());
+            let mut starts = [[0u64; 8]; MAX_LANES];
+            for (i, start) in starts[..n].iter_mut().enumerate() {
+                *start = self.chain_start(first + (done + i) as u64);
+            }
+            backend.expand(&starts[..n], &mut work.keys, KEY_STRIDE);
+            starts.zeroize();
+            for i in 0..n {
+                use_key(&work.keys[i * KEY_STRIDE..][..BLOCK_SIZE], &mut work.scratch)?;
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `SHA-512(SHA-512(primary || key || index) || key)`, the first link of a block's chain.
+    fn chain_start(&self, index: u64) -> [u64; 8] {
+        let seed = self.prefix.clone().chain_update(index.to_be_bytes()).finalize();
+        let start = Sha512::new().chain_update(seed).chain_update(&self.key).finalize();
+        core::array::from_fn(|i| u64::from_be_bytes(start[i * 8..][..8].try_into().unwrap()))
+    }
+}
+
+/// What unlocks an encrypted file.
+#[derive(Clone, Copy)]
+pub enum Secret<'a> {
+    Key(&'a [u8]),
+    PrivateKey(&'a PrivateKey),
+}
+
+impl Secret<'_> {
+    /// The cipher for a file with this header.
+    pub fn cipher(self, header: &Header) -> Result<Cipher> {
+        match (&header.wrapped_key, self) {
+            (None, Secret::Key(key)) => Ok(Cipher::new(key)),
+            (Some(wrapped), Secret::PrivateKey(rsa)) => Ok(Cipher::new(&rsa.unwrap(wrapped)?)),
+            (None, Secret::PrivateKey(_)) => Err(Error::NeedsKey),
+            (Some(_), Secret::Key(_)) => Err(Error::NeedsPrivateKey),
+        }
+    }
+}
+
+/// 0 means every core.
+pub(crate) fn thread_count(asked: usize) -> usize {
+    if asked > 0 { asked } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
+}
+
+/// Hands out ranges of blocks to worker threads.
+#[cfg(any(unix, windows))]
+pub(crate) struct Batches {
+    next: AtomicUsize,
+    batch: usize,
+    total: usize,
+}
+
+#[cfg(any(unix, windows))]
+impl Batches {
+    pub(crate) fn new(total: usize, batch: usize) -> Self {
+        Batches { next: AtomicUsize::new(0), batch, total }
+    }
+
+    pub(crate) fn take(&self) -> Option<(usize, usize)> {
+        let start = self.next.fetch_add(self.batch, Ordering::Relaxed);
+        (start < self.total).then(|| (start, self.batch.min(self.total - start)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_backend_and_batch_size_agree() {
+        let blocks = 11;
+        let plain: Vec<u8> = (0..blocks * BLOCK_SIZE).map(|i| ((i * 31) >> 7) as u8).collect();
+        for key in [&b"key-0"[..], b"key-1", b"key-5"] {
+            let mut expected = plain.clone();
+            let one = Cipher::with_backend(key, Backend::Scalar);
+            for (i, b) in expected.chunks_mut(BLOCK_SIZE).enumerate() {
+                one.process(Direction::Encrypt, i as u64, b, &mut one.workspace(1));
+            }
+            for backend in Backend::available() {
+                let c = Cipher::with_backend(key, backend);
+                let mut data = plain.clone();
+                c.process(Direction::Encrypt, 0, &mut data, &mut c.workspace(blocks));
+                assert!(data == expected, "{backend:?} encrypt");
+                c.process_parallel(Direction::Decrypt, 0, &mut data, 3);
+                assert!(data == plain, "{backend:?} decrypt");
+            }
+        }
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "enigmatrix-python"
+description = "The Enigmatrix engine as a native Python module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "enigmatrix"
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+enigmatrix-core.workspace = true
+pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
