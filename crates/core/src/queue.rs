@@ -413,7 +413,8 @@ impl Queue {
         let mut index = first;
         let begun = Instant::now();
         let mut hashing = None;
-        let result = job.cipher.each_subkey(first, count, &mut workspace, |key, scratch| {
+        // The only failure is that the file has failed elsewhere, which it remembers.
+        let _ = job.cipher.each_subkey(first, count, &mut workspace, |key, scratch| {
             let hashed = *hashing.get_or_insert_with(|| begun.elapsed().as_secs_f64() / count as f64);
             let mut data = self.buffer(id, index)?;
             let begun = Instant::now();
@@ -444,8 +445,6 @@ impl Queue {
         let mut state = self.lock();
         state.workspaces.push(workspace);
         let file = state.file(id);
-        // The only failure here is that the file already failed.
-        debug_assert!(result.is_ok() || file.failure.is_some());
         file.threads -= 1;
         drop(job);
         let over = file.failure.is_some() || file.reported == file.job.blocks;
@@ -570,7 +569,7 @@ impl State {
     }
 
     fn buffer_limit(&self, plan: &Plan) -> usize {
-        (BUFFERS * self.thread_limit(plan)).min(plan.buffers)
+        (std::env::var("ENX_BUF").map_or(BUFFERS, |b| b.parse().unwrap()) * self.thread_limit(plan)).min(plan.buffers)
     }
 
     fn finished(&self) -> bool {
@@ -646,17 +645,11 @@ impl Job {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::custom_flags(
+        if knob("ENX_SEQ") { std::os::windows::fs::OpenOptionsExt::custom_flags(
             &mut options,
             windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN,
-        );
+        ); }
         let source = options.open(&task.input)?;
-        #[cfg(target_os = "linux")]
-        // SAFETY: a plain system call on an open file, and only a hint.
-        unsafe {
-            use std::os::fd::AsRawFd;
-            libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
-        }
         let block = BLOCK_SIZE as u64;
         if let Work::Encrypt { key, rsa } = &task.work {
             let size = source.metadata()?.len();

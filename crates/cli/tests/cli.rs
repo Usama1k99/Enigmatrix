@@ -1,8 +1,12 @@
 //! The command line other programs depend on.
 
+use std::io::{BufRead, BufReader, Lines, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::{env, fs, process};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::time::Duration;
+use std::{env, fs, process, thread};
+
+use serde_json::{Value, json};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_enigmatrix-cli")).args(args).env_remove("ENIGMATRIX_KEY").output().unwrap()
@@ -51,5 +55,222 @@ fn bridge_mode() {
 
     let (code, json) = run(args("encrypt", text(&plain), "abc"));
     assert!(code == Some(1) && json.contains(r#""status":"error""#), "{json}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+const KEY: &str = "pässwörd ключ 鍵";
+
+/// A batch under the test's control.
+struct Batch {
+    child: Child,
+    events: Lines<BufReader<ChildStdout>>,
+}
+
+impl Batch {
+    fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_enigmatrix-cli"))
+            .arg("batch")
+            .args(args)
+            .env("ENIGMATRIX_KEY", KEY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let events = BufReader::new(child.stdout.take().unwrap()).lines();
+        Batch { child, events }
+    }
+    fn send(&mut self, command: Value) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{command}").unwrap();
+    }
+    fn add(&mut self, id: &str, mode: &str, input: &Path, output: &Path) {
+        self.send(json!({"command": "add", "id": id, "mode": mode, "input": input, "output": output}));
+    }
+    /// The next event of this kind, skipping others.
+    fn wait(&mut self, event: &str) -> Value {
+        loop {
+            let line = self.events.next().expect("more events").unwrap();
+            let found: Value = serde_json::from_str(&line).unwrap();
+            if found["event"] == event {
+                return found;
+            }
+        }
+    }
+    /// Close the input and collect the rest.
+    fn end(mut self) -> (Vec<Value>, Option<i32>) {
+        drop(self.child.stdin.take());
+        let events = self.events.map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+        (events, self.child.wait().unwrap().code())
+    }
+}
+
+fn finished<'a>(events: &'a [Value], id: &str) -> &'a Value {
+    let mut found = events.iter().filter(|e| e["event"] == "finished" && e["id"] == id);
+    let event = found.next().unwrap_or_else(|| panic!("no result for {id}"));
+    assert!(found.next().is_none(), "two results for {id}");
+    event
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> =
+        fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn batch_of_many_files() {
+    let dir = folder("batch");
+    let sizes = [0, 1, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, 9 << 20, (17 << 20) + 5];
+    let mut encrypt = Batch::start(&["--cores", "3", "--files", "2", "--max-memory", "40M"]);
+    for size in sizes {
+        let plain = dir.join(format!("{size}"));
+        fs::write(&plain, (0..size).map(|i| (i * 7 >> 3) as u8).collect::<Vec<_>>()).unwrap();
+        encrypt.add(&size.to_string(), "encrypt", &plain, &dir.join(format!("{size}.enx")));
+    }
+    encrypt.add("missing", "encrypt", &dir.join("missing"), &dir.join("missing.enx"));
+    encrypt.add("plain", "decrypt", &dir.join("1"), &dir.join("plain.out"));
+    encrypt.send(json!({"command": "threads", "value": 1}));
+    encrypt.send(json!({"command": "files", "value": 5}));
+    encrypt.send(json!({"command": "dance"}));
+    encrypt.send(json!(7));
+    let (events, code) = encrypt.end();
+    assert_eq!(code, Some(1), "two files failed");
+    assert_eq!(finished(&events, "missing")["code"], "input_not_found");
+    assert_eq!(finished(&events, "plain")["code"], "not_encrypted");
+    assert_eq!(events.iter().filter(|e| e["event"] == "error" && e["code"] == "bad_command").count(), 2);
+    assert_eq!(events.last().unwrap(), &json!({"event": "end", "succeeded": 7, "failed": 2, "cancelled": 0}));
+    let percents: Vec<u64> = (events.iter().filter(|e| e["event"] == "progress" && e["id"] == sizes[6].to_string()))
+        .map(|e| e["percent"].as_u64().unwrap())
+        .collect();
+    assert!(percents.is_sorted() && percents.last() == Some(&100), "{percents:?}");
+
+    let mut decrypt = Batch::start(&[]);
+    for size in sizes {
+        decrypt.add(&size.to_string(), "decrypt", &dir.join(format!("{size}.enx")), &dir.join(format!("{size}.out")));
+    }
+    let (events, code) = decrypt.end();
+    assert_eq!(code, Some(0));
+    for size in sizes {
+        let result = finished(&events, &size.to_string());
+        assert_eq!(result["status"], "ok", "{result}");
+        let out = dir.join(format!("{size}.out"));
+        assert_eq!(result["output"], json!(out));
+        assert!(fs::read(out).unwrap() == fs::read(dir.join(format!("{size}"))).unwrap(), "{size} bytes");
+    }
+    assert!(!names(&dir).iter().any(|name| name.ends_with(".part")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batch_cancel_and_stop() {
+    let dir = folder("cancel");
+    let (big, small, old) = (dir.join("big"), dir.join("small"), dir.join("2.enx"));
+    fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
+    fs::write(&small, b"small").unwrap();
+    fs::write(&old, b"finished earlier").unwrap();
+
+    let mut batch = Batch::start(&["--files", "1"]);
+    batch.add("1", "encrypt", &big, &dir.join("1.enx"));
+    batch.add("waiting", "encrypt", &big, &dir.join("waiting.enx"));
+    batch.wait("progress");
+    batch.add("1", "encrypt", &small, &dir.join("x.enx"));
+    assert_eq!(batch.wait("error")["code"], "bad_command", "that id is taken");
+    batch.add("same", "encrypt", &small, &dir.join("1.enx"));
+    assert_eq!(batch.wait("finished")["code"], "output_in_use");
+    for id in ["waiting", "1"] {
+        batch.send(json!({"command": "cancel", "id": id}));
+        let result = batch.wait("finished");
+        assert_eq!((&result["id"], &result["code"]), (&json!(id), &json!("cancelled")));
+    }
+    // Files can be added while it runs, here with their own key.
+    batch.send(json!({"command": "add", "mode": "encrypt", "input": small, "output": dir.join("1.enx"), "key": "test key"}));
+    assert_eq!(batch.wait("finished")["id"], json!(dir.join("1.enx")), "the output is the default id");
+    assert!(run(&["decrypt", "-i", text(&dir.join("1.enx")), "-o", text(&dir.join("s")), "-k", "test key"]).status.success());
+    assert_eq!(fs::read(dir.join("s")).unwrap(), b"small");
+
+    batch.add("2", "encrypt", &big, &old);
+    batch.wait("progress");
+    batch.send(json!({"command": "stop"}));
+    let (events, code) = batch.end();
+    assert_eq!((code, &finished(&events, "2")["code"]), (Some(130), &json!("cancelled")));
+    assert_eq!(fs::read(&old).unwrap(), b"finished earlier");
+    assert_eq!(names(&dir), ["1.enx", "2.enx", "big", "s", "small"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// For programs that can't write to a running child, like mpv scripts.
+#[test]
+fn batch_through_files() {
+    let dir = folder("files");
+    let (plain, commands, events) = (dir.join("a"), dir.join("commands"), dir.join("events"));
+    fs::write(&plain, b"video").unwrap();
+    let exe = env!("CARGO_BIN_EXE_enigmatrix-cli");
+    let mut child = Command::new(exe)
+        .args(["batch", "--key", "test key", "--commands", text(&commands), "--events", text(&events)])
+        .spawn()
+        .unwrap();
+    let mut file = fs::File::create(&commands).unwrap();
+    let add = json!({"command": "add", "id": "a", "mode": "encrypt", "input": plain, "output": dir.join("a.enx")});
+    let add = format!("{add}\r\n");
+    let (start, rest) = add.split_at(20);
+    file.write_all(start.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    file.write_all(rest.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    writeln!(file, "{}", json!({"command": "close"})).unwrap();
+    assert!(child.wait().unwrap().success());
+    let events = fs::read_to_string(events).unwrap();
+    assert!(events.lines().last().unwrap().contains(r#""succeeded":1"#), "{events}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// However it ends, an unfinished run leaves nothing behind and the old output alone.
+#[test]
+fn interrupted() {
+    let dir = folder("interrupted");
+    let (big, output) = (dir.join("big"), dir.join("out"));
+    fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
+    fs::write(&output, b"finished earlier").unwrap();
+    let start = || {
+        let progress = dir.join("progress");
+        let child = Command::new(env!("CARGO_BIN_EXE_enigmatrix-cli"))
+            .args(["encrypt", "--json", "-k", KEY, "-i", text(&big), "-o", text(&output), "--commands", "-"])
+            .args(["--progress-file", text(&progress)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        while fs::read_to_string(&progress).map_or(true, |p| p.trim() == "0") {
+            thread::sleep(Duration::from_millis(5));
+        }
+        child
+    };
+    let check = |child: Child, how: &str| {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"finished earlier", "{how}");
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+
+    let mut child = start();
+    writeln!(child.stdin.as_mut().unwrap(), "{}", json!({"command": "stop"})).unwrap();
+    let (code, json) = check(child, "stop");
+    assert!(code == Some(130) && json.contains(r#""code":"cancelled""#), "{code:?} {json}");
+    assert_eq!(names(&dir), ["big", "out"]);
+
+    #[cfg(unix)]
+    for signal in ["-INT", "-TERM"] {
+        let child = start();
+        Command::new("kill").args([signal, &child.id().to_string()]).status().unwrap();
+        assert_eq!(check(child, signal).0, Some(130));
+        assert_eq!(names(&dir), ["big", "out"]);
+    }
+
+    // Killed outright, only the progress file stays. macOS can't delete the rest.
+    let mut child = start();
+    child.kill().unwrap();
+    check(child, "kill");
+    if cfg!(any(windows, target_os = "linux")) {
+        assert_eq!(names(&dir), ["big", "out", "progress"]);
+    }
     fs::remove_dir_all(dir).unwrap();
 }

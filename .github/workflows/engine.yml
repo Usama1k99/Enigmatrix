@@ -12,11 +12,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        args: ["", "--uncached"]
+        args:
+          - "--mb 1024 --rounds 5 --threads 1,2,4,8 b1:ENX_BUF=1=$NEW b2:ENX_BUF=2=$NEW b4=$NEW b2-noseq:ENX_BUF=2:ENX_SEQ=0=$NEW"
+          - "--uncached --mb 1024 --rounds 5 --threads 1,2,4,8 b2:ENX_BUF=2=$NEW b2-nopace:ENX_BUF=2:ENX_PACE=0=$NEW b2-noseq:ENX_BUF=2:ENX_SEQ=0=$NEW"
+          - "--batch 1024,9x75 --rounds 3 3.0.0=$OLD b2:ENX_BUF=2=$NEW"
+          - "--batch 60x5 --rounds 3 3.0.0=$OLD b2:ENX_BUF=2=$NEW"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { ref: v3.0.0, path: old }
       - run: cargo build --release -p enigmatrix-cli
       - run: cargo build --release -p enigmatrix-cli --manifest-path old/Cargo.toml
-      - run: python crates/cli/bench.py --mb 1536 --rounds 5 --threads 1,2,3,4,8 ${{ matrix.args }} 3.0.0=old/target/release/enigmatrix-cli.exe order+pace=target/release/enigmatrix-cli.exe order:ENX_PACE=0=target/release/enigmatrix-cli.exe free+pace:ENX_ORDER=0=target/release/enigmatrix-cli.exe
+      - shell: bash
+        run: |
+          OLD=old/target/release/enigmatrix-cli.exe NEW=target/release/enigmatrix-cli.exe
+          python crates/cli/bench.py ${{ matrix.args }}
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release -p enigmatrix-core -p enigmatrix-cli

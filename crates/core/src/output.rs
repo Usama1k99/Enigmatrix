@@ -31,7 +31,7 @@ impl Output {
                 Output { path, temp: Some(temp), file: Some(file) }
             }
         };
-        reserve(this.file(), size)?;
+        this.file().set_len(size)?;
         Ok(this)
     }
 
@@ -156,21 +156,4 @@ fn give_name(file: &File, path: &Path) -> Result<PathBuf> {
         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     })?;
     Ok(temp)
-}
-
-/// Claim the disk space up front, so a full disk shows at once.
-fn reserve(file: &File, size: u64) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if size > 0 {
-        use std::os::fd::AsRawFd;
-        // SAFETY: a plain system call on an open file.
-        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, size as libc::off_t) } == 0 {
-            return Ok(());
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::StorageFull {
-            return Err(e);
-        }
-    }
-    file.set_len(size)
 }
