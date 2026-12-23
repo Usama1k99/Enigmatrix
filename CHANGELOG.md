@@ -27,7 +27,7 @@ ones, and say so; use `--format 1` for files that they have to open.
 
 * **Encrypted files are named `.emx`** instead of `.enx`. Files named `.enx` still open, as the name makes no difference.
 * **ChaCha20 replaces the home-made cipher**, which is only used for the old format now. [Encryption Algorithm Explained](Encryption%20Algorithm%20Explained.md) tells why.
-* **Faster**: one thread takes about 20% less time than 3.2.0, and several threads use a third less CPU time. In browsers it's three times as fast.
+* **Faster**: large files take about half the time on processors with AVX2, and up to 30% less on those with AVX-512, where one thread can be about the same as before. In browsers it's three times as fast.
 * **No padding.** Files grow by about 100 bytes and 16 bytes per MiB, instead of up to 1 MiB.
 * **Guessing passwords is much slower**: each try takes about 17 ms and 19 MB of memory. So does opening a file. Many small files that weren't encrypted in one batch take longer to open because of this.
 * Files with the same password no longer have anything in common.
