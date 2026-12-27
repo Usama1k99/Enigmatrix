@@ -25,7 +25,12 @@ python crates\cli\bench.py --batch 200x3 <version>=<enigmatrix-cli.exe>
 
 6 cores, 12 threads, with AVX-512. 32 GB of memory, Windows 11 Pro. Drive C is a Crucial BX500 and drive D an Ant Esports
 690 Neo, both SATA SSDs. 3.2.0 and 4.0.0 were
-measured on 2026-12-23, and 4.1.0 on 2026-12-24. "Auto" leaves the number of threads to the engine.
+measured on 2026-12-23, 4.1.0 on 2026-12-24, and 4.2.0 on 2026-12-27. "Auto" leaves the number of threads to the engine.
+
+### What 4.2.0 changed
+
+Nothing in speed. It only lets programs choose another block size. Encrypting with "Auto" looks slower than with 4.1.0, so
+both were run side by side that day: 0.27 s for 4.1.0 and 0.29 s for 4.2.0, with the same CPU time. The drive was slower.
 
 ### What 4.1.0 changed
 
@@ -39,6 +44,9 @@ Drive C, 9 runs. Not measured before 4.1.0.
 
 | Version | Threads | Time | MB/s | User CPU | System CPU | Peak memory | Slowest |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.2.0 | 1 | 0.37 s | 1379 | 0.14 s | 0.22 s | 23 MB | 0.63 s |
+| 4.2.0 | 4 | 0.22 s | 2338 | 0.16 s | 0.25 s | 23 MB | 0.32 s |
+| 4.2.0 | Auto | 0.17 s | 2952 | 0.19 s | 0.27 s | 23 MB | 0.18 s |
 | 4.1.0 | 1 | 0.37 s | 1378 | 0.20 s | 0.17 s | 23 MB | 0.72 s |
 | 4.1.0 | 4 | 0.21 s | 2464 | 0.17 s | 0.22 s | 23 MB | 0.40 s |
 | 4.1.0 | Auto | 0.17 s | 2985 | 0.19 s | 0.23 s | 23 MB | 0.41 s |
@@ -66,6 +74,9 @@ Drive D, 9 runs.
 
 | Version | Threads | Time | MB/s | User CPU | System CPU | Peak memory | Slowest |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.2.0 | 1 | 0.43 s | 1197 | 0.17 s | 0.17 s | 23 MB | 0.58 s |
+| 4.2.0 | 4 | 0.26 s | 1947 | 0.16 s | 0.19 s | 23 MB | 0.72 s |
+| 4.2.0 | Auto | 0.29 s | 1770 | 0.16 s | 0.27 s | 23 MB | 0.36 s |
 | 4.1.0 | 1 | 0.41 s | 1235 | 0.14 s | 0.22 s | 23 MB | 0.80 s |
 | 4.1.0 | 4 | 0.23 s | 2210 | 0.19 s | 0.23 s | 23 MB | 0.42 s |
 | 4.1.0 | Auto | 0.19 s | 2686 | 0.12 s | 0.28 s | 23 MB | 0.42 s |
@@ -92,6 +103,9 @@ Drive C, 3 runs. "Batch" is one `enigmatrix-cli batch`. The others are one proce
 
 | Version | How | Time | MB/s | User CPU | System CPU | Peak memory | Slowest |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.2.0 | Batch | 0.64 s | 3135 | 0.95 s | 1.20 s | 76 MB | 0.81 s |
+| 4.2.0 | Processes, 3 threads each | 0.74 s | 2691 | 1.16 s | 1.38 s | 94 MB | 40.93 s |
+| 4.2.0 | Processes, 12 threads each | 0.87 s | 2311 | 1.47 s | 2.19 s | 94 MB | 0.90 s |
 | 4.1.0 | Batch | 0.67 s | 2988 | 0.73 s | 1.39 s | 76 MB | 0.87 s |
 | 4.1.0 | Processes, 3 threads each | 2.11 s | 950 | 0.95 s | 1.34 s | 94 MB | 7.27 s |
 | 4.1.0 | Processes, 12 threads each | 0.86 s | 2327 | 1.47 s | 2.25 s | 94 MB | 0.93 s |
@@ -110,6 +124,9 @@ Drive C, 3 runs.
 
 | Version | How | Time | MB/s | User CPU | System CPU | Peak memory | Slowest |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.2.0 | Batch | 1.48 s | 404 | 4.33 s | 0.67 s | 90 MB | 1.98 s |
+| 4.2.0 | Processes, 3 threads each | 3.00 s | 200 | 4.58 s | 2.86 s | 94 MB | 3.75 s |
+| 4.2.0 | Processes, 12 threads each | 3.35 s | 179 | 4.33 s | 2.95 s | 94 MB | 9.39 s |
 | 4.1.0 | Batch | 1.28 s | 468 | 3.62 s | 1.55 s | 91 MB | 1.34 s |
 | 4.1.0 | Processes, 3 threads each | 2.80 s | 214 | 4.34 s | 3.55 s | 94 MB | 3.08 s |
 | 4.1.0 | Processes, 12 threads each | 2.83 s | 212 | 4.23 s | 3.86 s | 94 MB | 4.68 s |
