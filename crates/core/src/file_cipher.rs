@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::block::Scratch;
 use crate::cipher::{Unlock, thread_count};
-use crate::header::{Hardening, TAG, V2};
+use crate::header::{BLOCK_SIZES, Hardening, TAG, V2};
 use crate::{
     BLOCK_SIZE, Cipher, Direction, Error, Format, Header, Info, PublicKey, Result, Secret, V2_BLOCK, Workspace,
 };
@@ -225,6 +225,19 @@ impl FileCipher {
         Self::encrypt_with(plain_size, key, rsa, format, &Keyring::single()?, None)
     }
 
+    /// Like [`FileCipher::encrypt`] in format 2, with blocks of `block_size` bytes instead of
+    /// 1 MiB. Every version that knows format 2 opens the file.
+    ///
+    /// A block has to arrive whole before it can be checked. So smaller ones start sooner when
+    /// a file is played over a slow connection, for 16 bytes and a little time each.
+    ///
+    /// # Panics
+    /// If `block_size` isn't a power of two from 4 KiB to 16 MiB.
+    pub fn encrypt_in_blocks(plain_size: u64, key: &[u8], rsa: Option<&PublicKey>, block_size: usize) -> Result<Self> {
+        assert!(BLOCK_SIZES.contains(&block_size) && block_size.is_power_of_two(), "no such block size: {block_size}");
+        Self::encrypt_v2_with(plain_size, key, rsa, block_size, &Keyring::single()?)
+    }
+
     pub(crate) fn encrypt_with(
         plain_size: u64,
         key: &[u8],
@@ -244,6 +257,16 @@ impl FileCipher {
                 plain_size.div_ceil(BLOCK_SIZE as u64),
             ));
         }
+        Self::encrypt_v2_with(plain_size, key, rsa, V2_BLOCK, keyring)
+    }
+
+    fn encrypt_v2_with(
+        plain_size: u64,
+        key: &[u8],
+        rsa: Option<&PublicKey>,
+        block_size: usize,
+        keyring: &Keyring,
+    ) -> Result<Self> {
         let hardening = keyring.hardening();
         let (master, wrapped) = match rsa {
             None => (keyring.harden(key, &hardening), None),
@@ -253,7 +276,7 @@ impl FileCipher {
                 (master, Some(wrapped))
             }
         };
-        Ok(Self::encrypt_v2(plain_size, V2_BLOCK, &master, *random()?, hardening, wrapped))
+        Ok(Self::encrypt_v2(plain_size, block_size, &master, *random()?, hardening, wrapped))
     }
 
     fn encrypt_v2(
@@ -568,6 +591,28 @@ mod tests {
             let file = fixed(&plain, block_size);
             assert_eq!(blake3::hash(&file).to_hex().as_str(), fields[2], "{line}");
             assert!(open(file).unwrap() == plain, "{line}");
+        }
+    }
+
+    #[test]
+    fn other_block_sizes_open_like_any_file() {
+        let pair = crate::KeyPair::generate(2048).unwrap();
+        let public = crate::PublicKey::from_pem(&pair.public_pem).unwrap();
+        let private = PrivateKey::from_pem(&pair.private_pem).unwrap();
+        for block_size in [4 << 10, 256 << 10, V2_BLOCK, 16 << 20] {
+            for len in [0, 1, block_size - 1, block_size, 2 * block_size + 5] {
+                let plain = sample(len);
+                let file = FileCipher::encrypt_in_blocks(len as u64, b"key 2", None, block_size).unwrap();
+                assert_eq!((file.block_size(), file.blocks()), (block_size, len.div_ceil(block_size) as u64));
+                assert!(open(encrypted(&file, &plain)).unwrap() == plain, "{len} in {block_size}");
+                let file = FileCipher::encrypt_in_blocks(len as u64, b"", Some(&public), block_size).unwrap();
+                let opened = decrypt_bytes(encrypted(&file, &plain), Secret::PrivateKey(&private), 0).unwrap();
+                assert!(opened == plain, "{len} in {block_size} with RSA");
+            }
+        }
+        for wrong in [0, 2 << 10, 5000, 32 << 20] {
+            let made = std::panic::catch_unwind(|| FileCipher::encrypt_in_blocks(9, b"key 2", None, wrong));
+            assert!(made.is_err(), "{wrong}");
         }
     }
 

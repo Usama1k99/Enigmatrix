@@ -10,6 +10,9 @@ const MAX_WRAPPED_KEY: usize = 4096;
 pub(crate) const TAG: usize = 16;
 const CHECKSUM: usize = 8;
 
+/// The block sizes a header can hold. Only powers of two.
+pub(crate) const BLOCK_SIZES: std::ops::RangeInclusive<usize> = 1 << 12..=1 << 24;
+
 const MAGIC: [u8; 4] = *b"\x02EMX";
 const HAS_WRAPPED_KEY: u8 = 1;
 /// Everything before what unlocks the file, and after it.

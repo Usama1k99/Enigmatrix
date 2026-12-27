@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [Unreleased]
+
+### Added
+
+* Rust library: `FileCipher::encrypt_in_blocks` makes files with another block size, for playing them over slow connections. Every version since 4.0.0 opens them.
+
 ## [4.1.0] - 2026-12-24
 
 Faster on newer processors, and more files at a time in the app. The file format is unchanged.

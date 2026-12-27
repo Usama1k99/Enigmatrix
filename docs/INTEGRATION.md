@@ -67,6 +67,9 @@ To play or stream an encrypted file without decrypting all of it, use `FileCiphe
 file's `Info`. Any block can be checked and decrypted on its own with `process`: block `i` starts at `offset(i)` in the file
 and takes `stored_len(i)` bytes there. It has `plain_len(i)` bytes of the original, from `i * block_size()`.
 
+A block has to arrive whole before it can be checked. For files that are played over the internet, make them with
+`FileCipher::encrypt_in_blocks` and smaller blocks, such as 256 KiB. Every version since 4.0.0 opens them.
+
 ## Python
 
 ```bash
