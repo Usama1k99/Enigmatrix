@@ -8,7 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
-## [Unreleased]
+## [4.2.0] - 2026-12-27
+
+For programs that use the engine. The app, the command line and the file format are unchanged.
 
 ### Added
 
